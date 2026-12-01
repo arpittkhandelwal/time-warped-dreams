@@ -1,0 +1,9 @@
+torch
+torchvision
+gymnasium[box2d]
+torchdiffeq
+torchcde
+cma
+numpy
+matplotlib
+tqdm
