@@ -2,7 +2,7 @@
 
 Research project investigating **Time-Warped Dreams**: replacing the LSTM in the original World Models architecture (Ha & Schmidhuber, 2018) with a **Neural CDE** (Controlled Differential Equation), combined with **ensemble-based uncertainty** to reduce exploitation of learned dream environments.
 
-This repository contains the `CarRacing` baseline rollout collection and **Stage 1** (data sanity checks, Conv-VAE training, and latent trajectory encoding).
+This repository contains the `CarRacing` baseline rollout collection, **Stage 1** (data sanity checks, Conv-VAE training, and latent trajectory encoding), and **Stage 2** (baseline LSTM-MDN world model, evaluation, and `DreamEnv`).
 
 ## Setup
 
@@ -73,4 +73,43 @@ pip install -r requirements.txt
 
    ```bash
    python scripts/encode_latents.py --checkpoint checkpoints/vae/vae_best.pt --out data/latents --worst-out checkpoints/vae/recon_worst_val.png
+   ```
+
+## Stage 2: Baseline LSTM-MDN World Model & DreamEnv
+
+1. **Discover active latent dimensions** (`mean KL > 0.05` on val split -> `data/active_dims.json`, `D=12`) and verify `done_terminated` / tile-event reward stats:
+
+   ```bash
+   python scripts/find_active_dims.py
+   ```
+
+2. **Verify MDN-RNN model & temperature `tau -> 0` unit test** (`312,448` params with `D=12, H=256, K=5` vs. ~422k in Ha & Schmidhuber 2018 with `D=32`):
+
+   ```bash
+   python src/models/mdn_rnn.py
+   ```
+
+3. **Train the LSTM-MDN world model**:
+
+   - Smoke test (2 epochs on 100 episodes):
+     ```bash
+     python scripts/train_mdn_rnn.py --epochs 2 --max-episodes 100 --batch-size 64 --lr 1e-3 --seq-len 64 --device mps --seed 42 --out checkpoints/mdn_rnn
+     ```
+   - Full training (e.g., 25 epochs on all 900 train / 100 val episodes):
+     ```bash
+     mkdir -p logs
+     nohup caffeinate -dims python -u scripts/train_mdn_rnn.py --epochs 25 --batch-size 64 --lr 1e-3 --seq-len 64 --device mps --seed 42 --out checkpoints/mdn_rnn > logs/mdn_rnn_train.log 2>&1 < /dev/null &
+     tail -f logs/mdn_rnn_train.log
+     ```
+
+4. **Evaluate dynamics** (one-step val NLL, tile-event P/R/F1/AUC, and open-loop rollout drift for `tau=1.0` & `tau=0.5` -> `results/baseline_lstm.json` + `results/open_loop_drift.png`):
+
+   ```bash
+   python scripts/eval_dynamics.py
+   ```
+
+5. **Sanity-check `DreamEnv`** (20×200 random-action dreams at `tau=0.5/1.0/1.2` + decoded 3×8 filmstrip -> `results/dream_filmstrip.png`):
+
+   ```bash
+   python src/dream_env.py
    ```

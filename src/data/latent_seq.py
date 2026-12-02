@@ -1,0 +1,187 @@
+"""Sequence dataset over encoded CarRacing latent episodes with per-batch resampling."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+
+@dataclass(frozen=True)
+class EpisodeLatents:
+    """In-memory post-skip latent trajectory for one episode (active dims only)."""
+
+    episode_id: int
+    mu: np.ndarray  # (T_post, D) float32
+    std: np.ndarray  # (T_post, D) float32
+    actions: np.ndarray  # (T_post, 3) float32
+    rewards: np.ndarray  # (T_post,) float32
+    tile_event: np.ndarray  # (T_post,) float32
+    done_terminated: np.ndarray  # (T_post,) float32
+
+
+def load_active_dims(active_dims_path: Path) -> list[int]:
+    """Load the active latent dimension indices from ``data/active_dims.json``."""
+    with open(active_dims_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    return [int(i) for i in payload["active_dims"]]
+
+
+def load_split_episodes(
+    latents_dir: Path,
+    episode_ids: list[int],
+    active_dims: list[int],
+    max_steps: int = 1000,
+) -> list[EpisodeLatents]:
+    """Load post-skip latent episodes for a split into RAM (~100 MB total)."""
+    episodes: list[EpisodeLatents] = []
+    dims_idx = np.asarray(active_dims, dtype=np.int64)
+
+    for ep_id in episode_ids:
+        path = latents_dir / f"episode_{ep_id:05d}.npz"
+        with np.load(path) as data:
+            mu_all = data["mu"]
+            logvar_all = data["logvar"]
+            actions_all = data["actions"]
+            rewards_all = data["rewards"]
+            tile_all = data["tile_event"]
+            skip_frames = int(data["skip_frames"])
+
+        ep_len = len(rewards_all)
+        if ep_len <= skip_frames + 1:
+            continue
+
+        # done_terminated is True ONLY on the final step of early terminations (T < max_steps)
+        done_terminated = np.zeros(ep_len, dtype=np.float32)
+        if ep_len < max_steps:
+            done_terminated[-1] = 1.0
+
+        mu_post = mu_all[skip_frames:, dims_idx].astype(np.float32, copy=True)
+        std_post = np.exp(0.5 * logvar_all[skip_frames:, dims_idx]).astype(
+            np.float32, copy=False
+        )
+        episodes.append(
+            EpisodeLatents(
+                episode_id=ep_id,
+                mu=mu_post,
+                std=std_post,
+                actions=actions_all[skip_frames:].astype(np.float32, copy=True),
+                rewards=rewards_all[skip_frames:].astype(np.float32, copy=True),
+                tile_event=tile_all[skip_frames:].astype(np.float32, copy=True),
+                done_terminated=done_terminated[skip_frames:],
+            )
+        )
+    return episodes
+
+
+class LatentSequenceDataset(Dataset):
+    """Windowed sequence dataset that resamples z ~ N(mu, sigma) per batch.
+
+    In training mode (``deterministic=False``), each ``__getitem__`` draws a
+    random window of length ``seq_len`` (needing ``seq_len + 1`` consecutive
+    post-skip steps) without crossing episode boundaries, weighted uniformly over
+    all valid start positions. In validation mode (``deterministic=True``),
+    strided windows are pre-indexed and sampled with fixed noise for repeatable
+    evaluation.
+    """
+
+    def __init__(
+        self,
+        episodes: list[EpisodeLatents],
+        seq_len: int = 64,
+        seed: int = 42,
+        deterministic: bool = False,
+        samples_per_epoch: Optional[int] = None,
+        val_stride: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+        self.seq_len = seq_len
+        self.deterministic = deterministic
+        self.rng = np.random.default_rng(seed)
+
+        # Keep only episodes long enough to form at least one (seq_len + 1) slice
+        self.episodes = [ep for ep in episodes if len(ep.mu) >= seq_len + 1]
+        if not self.episodes:
+            raise ValueError(f"No episodes have length >= seq_len + 1 ({seq_len + 1}).")
+
+        self.valid_starts = np.array(
+            [len(ep.mu) - seq_len for ep in self.episodes], dtype=np.int64
+        )
+        self.cum_starts = np.cumsum(self.valid_starts)
+        self.total_valid_windows = int(self.cum_starts[-1])
+
+        # Compute dataset-wide positive/negative counts for done_terminated pos_weight
+        total_steps = sum(len(ep.done_terminated) - 1 for ep in self.episodes)
+        pos_done = sum(float(ep.done_terminated[1:].sum()) for ep in self.episodes)
+        neg_done = max(total_steps - pos_done, 0.0)
+        self.done_pos_weight = float(neg_done / max(pos_done, 1.0))
+
+        pos_tile = sum(float(ep.tile_event[1:].sum()) for ep in self.episodes)
+        self.tile_pos_rate = float(pos_tile / max(total_steps, 1))
+
+        if deterministic:
+            stride = val_stride if val_stride is not None else seq_len
+            self.fixed_windows: list[tuple[int, int]] = []
+            for ep_idx, ep in enumerate(self.episodes):
+                max_start = len(ep.mu) - (seq_len + 1)
+                for s in range(0, max_start + 1, stride):
+                    self.fixed_windows.append((ep_idx, s))
+                # Always include the tail window so episode ends (and terminals) are covered
+                if max_start > 0 and (max_start % stride) != 0:
+                    self.fixed_windows.append((ep_idx, max_start))
+            self._length = len(self.fixed_windows)
+        else:
+            self.fixed_windows = []
+            # Default: ~16 random windows per episode per epoch
+            self._length = (
+                samples_per_epoch
+                if samples_per_epoch is not None
+                else len(self.episodes) * 16
+            )
+
+    def __len__(self) -> int:
+        return self._length
+
+    def _slice_window(
+        self, ep: EpisodeLatents, start: int, rng: np.random.Generator
+    ) -> dict[str, torch.Tensor]:
+        end = start + self.seq_len + 1
+        mu_win = ep.mu[start:end]
+        std_win = ep.std[start:end]
+
+        eps = rng.standard_normal(size=mu_win.shape).astype(np.float32)
+        z_win = mu_win + std_win * eps
+
+        z_in = torch.from_numpy(z_win[:-1].copy())
+        a_in = torch.from_numpy(ep.actions[start : start + self.seq_len].copy())
+        z_target = torch.from_numpy(z_win[1:].copy())
+        tile_target = torch.from_numpy(ep.tile_event[start + 1 : end].copy())
+        reward_target = torch.from_numpy(ep.rewards[start + 1 : end].copy())
+        done_target = torch.from_numpy(ep.done_terminated[start + 1 : end].copy())
+
+        return {
+            "z_in": z_in,
+            "a_in": a_in,
+            "z_target": z_target,
+            "tile_target": tile_target,
+            "reward_target": reward_target,
+            "done_target": done_target,
+        }
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        if self.deterministic:
+            ep_idx, start = self.fixed_windows[idx]
+            local_rng = np.random.default_rng(100000 + idx)
+            return self._slice_window(self.episodes[ep_idx], start, local_rng)
+
+        # Sample uniformly across all valid (episode, start) positions
+        global_pos = int(self.rng.integers(0, self.total_valid_windows))
+        ep_idx = int(np.searchsorted(self.cum_starts, global_pos, side="right"))
+        prev_cum = int(self.cum_starts[ep_idx - 1]) if ep_idx > 0 else 0
+        start = global_pos - prev_cum
+        return self._slice_window(self.episodes[ep_idx], start, self.rng)
