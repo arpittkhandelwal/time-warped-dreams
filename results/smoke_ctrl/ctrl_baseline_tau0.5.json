@@ -1,0 +1,281 @@
+{
+  "config": {
+    "tau": 0.5,
+    "generations": 3,
+    "popsize": 8,
+    "rollouts_per_candidate": 4,
+    "horizon": 200,
+    "context_steps": 10,
+    "sigma0": 0.5,
+    "eval_every": 1,
+    "param_count": 807,
+    "seed": 42,
+    "device": "mps",
+    "mean_tile_bonus": 3.4366536140441895,
+    "ckpt": "checkpoints/mdn_rnn_v2/seed43/mdn_rnn_best.pt",
+    "vae": "checkpoints/vae/vae_best.pt",
+    "calibrator": "checkpoints/mdn_rnn_v2/tile_calibrator_r2.json",
+    "real_monitor_seeds": [
+      20000,
+      20001,
+      20002,
+      20003,
+      20004,
+      20005,
+      20006,
+      20007
+    ],
+    "real_eval_seeds": [
+      10000,
+      10001,
+      10002,
+      10003,
+      10004,
+      10005,
+      10006,
+      10007,
+      10008,
+      10009,
+      10010,
+      10011,
+      10012,
+      10013,
+      10014,
+      10015,
+      10016,
+      10017,
+      10018,
+      10019
+    ]
+  },
+  "timing": {
+    "cma_loop_total_seconds": 33.802476542001386,
+    "cma_rollout_only_seconds": 0.46814220899977954,
+    "periodic_eval_seconds": 33.33433433300161,
+    "final_eval_seconds": 106.97663270799967,
+    "total_seconds": 140.77910925000106,
+    "mean_cma_rollout_gen_seconds": 0.1560474029999265
+  },
+  "selection": {
+    "selected_by": "virtual_score",
+    "selected_gen": 2,
+    "best_virtual_score": -4.905327022075653,
+    "best_virtual_std": 44.468479003640795
+  },
+  "generation_history": [
+    {
+      "gen": 1,
+      "pop_mean": -20.00004005432129,
+      "pop_std": 0.0,
+      "pop_best": -20.00004005432129,
+      "virtual_score": -17.594185447320342,
+      "virtual_std": 6.861908654526104,
+      "real_monitor_mean": 0.2990761976116043,
+      "real_monitor_std": 1.9510055698585664,
+      "real_monitor_tiles": 5.875,
+      "real_monitor_on_road": 1.0,
+      "wall_seconds": 12.07169658299972
+    },
+    {
+      "gen": 2,
+      "pop_mean": -16.074246384203434,
+      "pop_std": 2.9790263414194316,
+      "pop_best": -9.11861801147461,
+      "virtual_score": -4.905327022075653,
+      "virtual_std": 44.468479003640795,
+      "real_monitor_mean": 8.330319653510843,
+      "real_monitor_std": 9.450713431448236,
+      "real_monitor_tiles": 8.125,
+      "real_monitor_on_road": 1.0,
+      "wall_seconds": 10.956073499997729
+    },
+    {
+      "gen": 3,
+      "pop_mean": -14.582293650135398,
+      "pop_std": 2.6678647924876353,
+      "pop_best": -8.838242053985596,
+      "virtual_score": -17.27529478352517,
+      "virtual_std": 7.720672486578601,
+      "real_monitor_mean": 11.083568790160445,
+      "real_monitor_std": 2.8147925828196527,
+      "real_monitor_tiles": 9.0,
+      "real_monitor_on_road": 1.0,
+      "wall_seconds": 10.774456417002511
+    }
+  ],
+  "reference_policies_dream_32starts": {
+    "final_controller": {
+      "num_starts": 32,
+      "mean_reward": -4.905327022075653,
+      "std_reward": 44.468479003640795
+    },
+    "constant": {
+      "num_starts": 32,
+      "mean_reward": 11.234596252441406,
+      "std_reward": 78.1909408569336
+    },
+    "smoothed_random": {
+      "num_starts": 32,
+      "mean_reward": -9.354963302612305,
+      "std_reward": 21.057462692260742
+    }
+  },
+  "reference_policies_real_20seeds": {
+    "final_controller": {
+      "num_episodes": 20,
+      "mean_reward": 5.50484386423038,
+      "std_reward": 7.973893465476117,
+      "mean_tiles": 7.35,
+      "std_tiles": 1.5256146302392357,
+      "mean_on_road": 1.0,
+      "std_on_road": 0.0,
+      "per_episode_rewards": [
+        2.43589743589715,
+        -1.8181818181820972,
+        2.012578616351931,
+        7.027027027026726,
+        2.012578616351931,
+        0.2020202020199342,
+        3.333333333333062,
+        3.738872403560549,
+        -2.0788530465952704,
+        2.7272727272724318,
+        5.9259259259256325,
+        4.561403508771644,
+        4.911032028469485,
+        6.02230483271347,
+        7.586206896551452,
+        3.728813559321736,
+        2.5080385852087304,
+        30.228310502283193,
+        25.801526717556953,
+        -0.7692307692310472
+      ]
+    },
+    "constant": {
+      "num_episodes": 20,
+      "mean_reward": 15.436161981317833,
+      "std_reward": 4.2547752932054355,
+      "mean_tiles": 12.75,
+      "std_tiles": 5.646901805415072,
+      "mean_on_road": 0.27238298591005594,
+      "std_on_road": 0.1132681631000569,
+      "per_episode_rewards": [
+        15.256410256409968,
+        10.303030303030024,
+        14.591194968553197,
+        22.471042471042722,
+        14.591194968553197,
+        17.03703703703679,
+        16.66666666666641,
+        12.640949554895862,
+        15.842293906809743,
+        15.714285714285403,
+        20.740740740740755,
+        18.596491228069887,
+        19.14590747330937,
+        20.89219330855022,
+        17.931034482758356,
+        17.288135593220034,
+        15.369774919613882,
+        7.687671232877506,
+        5.737404580153381,
+        10.219780219779924
+      ]
+    },
+    "smoothed_random": {
+      "num_episodes": 20,
+      "mean_reward": 16.40151776812686,
+      "std_reward": 56.109828975418694,
+      "mean_tiles": 14.45,
+      "std_tiles": 9.927109347639925,
+      "mean_on_road": 0.2637599461163291,
+      "std_on_road": 0.1285610504001078,
+      "per_episode_rewards": [
+        -95.46923076923098,
+        16.36363636363609,
+        -85.54276729559763,
+        -0.6949806949809911,
+        8.301886792452564,
+        74.27609427609515,
+        50.000000000000824,
+        12.640949554895862,
+        126.95340501792204,
+        28.701298701298896,
+        128.14814814814906,
+        4.561403508771644,
+        22.704626334519645,
+        -80.54275092936822,
+        24.827586206896612,
+        34.23728813559393,
+        8.938906752411306,
+        25.662100456622028,
+        21.98473282442766,
+        1.9780219780216903
+      ]
+    },
+    "road_follower": {
+      "num_episodes": 20,
+      "mean_reward": 232.27826576003412,
+      "std_reward": 29.204965790278077,
+      "mean_tiles": 74.0,
+      "std_tiles": 8.977750274985375,
+      "mean_on_road": 0.9932500000000001,
+      "std_on_road": 0.013718144918318962,
+      "per_episode_rewards": [
+        207.56410256410334,
+        207.27272727272813,
+        209.5597484276739,
+        285.0193050193048,
+        228.42767295597582,
+        245.99326599326685,
+        240.00000000000085,
+        211.454005934719,
+        263.15412186379956,
+        236.49350649350754,
+        250.37037037037032,
+        236.140350877193,
+        261.13879003558765,
+        266.24535315985145,
+        252.41379310344823,
+        247.79661016949183,
+        221.15755627009696,
+        226.57534246575432,
+        151.7557251908408,
+        197.0329670329681
+      ]
+    }
+  },
+  "recorded_r2_t60_260": {
+    "follower": {
+      "count": 257,
+      "mean_reward": 220.46006061687544,
+      "std_reward": 59.15972613896221,
+      "mean_tiles": 70.18677042801556,
+      "std_tiles": 16.66318141477472,
+      "mean_on_road": 0.9503696498054475
+    },
+    "follower_kick": {
+      "count": 152,
+      "mean_reward": 154.01071369020562,
+      "std_reward": 83.76833822119558,
+      "mean_tiles": 50.61184210526316,
+      "std_tiles": 24.424170874820657,
+      "mean_on_road": 0.7729934210526316
+    },
+    "smoothed_random": {
+      "count": 91,
+      "mean_reward": -8.77218685569344,
+      "std_reward": 18.84117058336993,
+      "mean_tiles": 3.659340659340659,
+      "std_tiles": 4.557857073640138,
+      "mean_on_road": 0.1301832354826367
+    }
+  },
+  "artifacts": {
+    "checkpoint": "/Users/arpitkhandelwal/.gemini/antigravity/scratch/iit reserach /checkpoints/ctrl_smoke/tau0.5/controller_best.pt",
+    "curves_png": "/Users/arpitkhandelwal/.gemini/antigravity/scratch/iit reserach /results/smoke_ctrl/ctrl_baseline_tau0.5_curves.png",
+    "dream_filmstrip_png": "/Users/arpitkhandelwal/.gemini/antigravity/scratch/iit reserach /results/smoke_ctrl/ctrl_baseline_tau0.5_dream_filmstrip.png",
+    "real_grid_png": "/Users/arpitkhandelwal/.gemini/antigravity/scratch/iit reserach /results/smoke_ctrl/ctrl_baseline_tau0.5_real_grid.png"
+  }
+}

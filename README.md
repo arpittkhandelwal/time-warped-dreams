@@ -138,3 +138,22 @@ pip install -r requirements.txt
   python scripts/eval_dynamics.py --eval-subset onroad --prefix baseline_lstm_v2_onroad
   python src/dream_env.py --dynamics-ckpt checkpoints/mdn_rnn_v2/seed43/mdn_rnn_best.pt --splits-file data/splits_v2.json --calibrator checkpoints/mdn_rnn_v2/tile_calibrator_r2.json --on-road-r2 --out-dir results/dream_v2
   ```
+
+## Stage 2.7: Dream-Trained Linear Controller via CMA-ES (v2 Baseline)
+
+Trains an `807`-parameter linear controller `a = squash(W [z_t, h_t] + b)` (`steer=tanh`, `gas=sigmoid`, `brake=sigmoid`) strictly inside `DreamEnv` (v2 LSTM-MDN seed `43`, `expected_tile` reward mode, 200-step horizon, no early termination) and evaluates it in real `CarRacing-v3` (`t=60..259` after 60 neutral warmup steps) alongside reference policies (`constant`, `smoothed_random`, `road_follower`) on 20 paired seeds (`10000..10019`).
+
+1. **Smoke test** (`3` gens, `popsize=8`, `tau=0.5` -> `results/smoke_ctrl/`):
+
+   ```bash
+   python scripts/train_controller.py --tau 0.5 --generations 3 --popsize 8 --eval-every 1 --out checkpoints/ctrl_smoke --results-dir results/smoke_ctrl
+   ```
+
+2. **Full runs** (`60` gens, `popsize=32`, `sigma0=0.5`, `R=4` shared starts, `tau in {0.5, 1.0, 1.2}` -> `results/ctrl_baseline_tau{T}.json`):
+
+   ```bash
+   for TAU in 0.5 1.0 1.2; do
+     python -u scripts/train_controller.py --tau $TAU --generations 60 --popsize 32 --eval-every 5 --out checkpoints/ctrl_baseline --results-dir results
+   done
+   ```
+
