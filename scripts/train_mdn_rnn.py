@@ -20,7 +20,7 @@ from src.data.latent_seq import (
     LatentSequenceDataset,
     compute_train_baselines,
     load_active_dims,
-    load_split_episodes,
+    load_v1_v2_splits,
 )
 from src.eval_utils import evaluate_teacher_forced
 from src.models.mdn_rnn import MDNRNN, MDNRNNLossWeights
@@ -75,7 +75,13 @@ def parse_args() -> argparse.Namespace:
         "--latents-dir",
         type=str,
         default="data/latents",
-        help="Directory with latent episode_*.npz files.",
+        help="Directory with v1 latent episode_*.npz files.",
+    )
+    parser.add_argument(
+        "--latents-r2-dir",
+        type=str,
+        default="data/latents_r2",
+        help="Directory with Round-2 latent episode_*.npz files (when using splits_v2.json).",
     )
     parser.add_argument(
         "--splits-file",
@@ -105,6 +111,7 @@ def main() -> None:
 
     device = resolve_device(args.device)
     latents_dir = resolve_path(args.latents_dir)
+    latents_r2_dir = resolve_path(args.latents_r2_dir)
     splits_path = resolve_path(args.splits_file)
     active_dims_path = resolve_path(args.active_dims_file)
     out_dir = ensure_dir(resolve_path(args.out))
@@ -112,24 +119,15 @@ def main() -> None:
     active_dims = load_active_dims(active_dims_path)
     z_dim = len(active_dims)
 
-    with open(splits_path, "r", encoding="utf-8") as f:
-        splits = json.load(f)
-    train_ids = [int(x) for x in splits["train"]]
-    val_ids = [int(x) for x in splits["val"]]
-
-    if args.max_episodes is not None:
-        n_val = max(1, int(round(args.max_episodes * 0.1)))
-        n_train = max(1, args.max_episodes - n_val)
-        train_ids = train_ids[:n_train]
-        val_ids = val_ids[:n_val]
-        logger.info(
-            "Smoke-test cap active: %d train episodes, %d val episodes.",
-            len(train_ids),
-            len(val_ids),
-        )
-
-    train_episodes = load_split_episodes(latents_dir, train_ids, active_dims)
-    val_episodes = load_split_episodes(latents_dir, val_ids, active_dims)
+    loaded = load_v1_v2_splits(
+        splits_path=splits_path,
+        latents_v1_dir=latents_dir,
+        latents_r2_dir=latents_r2_dir,
+        active_dims=active_dims,
+        max_episodes=args.max_episodes,
+    )
+    train_episodes = loaded["train"]
+    val_episodes = loaded["val_all"]
     _, train_mean_reward = compute_train_baselines(train_episodes)
 
     model = MDNRNN(z_dim=z_dim, action_dim=3, hidden_size=256, num_gaussians=5).to(device)

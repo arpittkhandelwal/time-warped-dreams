@@ -1,0 +1,139 @@
+{
+  "method": "isotonic_pav",
+  "mean_tile_bonus": 3.5052618980407715,
+  "eval_actual_rate": 0.006854166666666666,
+  "before": {
+    "brier": 0.005222179980701889,
+    "ece": 0.001481431967035791,
+    "mean_pred_prob": 0.008073612116277218,
+    "bins": [
+      {
+        "bin": "[0.0,0.1)",
+        "count": 47030,
+        "mean_pred_prob": 0.001197844874506131,
+        "empirical_pos_rate": 0.0011269402509036786
+      },
+      {
+        "bin": "[0.1,0.2)",
+        "count": 191,
+        "mean_pred_prob": 0.14460278364844348,
+        "empirical_pos_rate": 0.16753926701570682
+      },
+      {
+        "bin": "[0.2,0.3)",
+        "count": 200,
+        "mean_pred_prob": 0.25046602845191956,
+        "empirical_pos_rate": 0.26
+      },
+      {
+        "bin": "[0.3,0.4)",
+        "count": 237,
+        "mean_pred_prob": 0.3467737042702703,
+        "empirical_pos_rate": 0.270042194092827
+      },
+      {
+        "bin": "[0.4,0.5)",
+        "count": 196,
+        "mean_pred_prob": 0.4485072377993136,
+        "empirical_pos_rate": 0.3622448979591837
+      },
+      {
+        "bin": "[0.5,0.6)",
+        "count": 106,
+        "mean_pred_prob": 0.5399251046045771,
+        "empirical_pos_rate": 0.36792452830188677
+      },
+      {
+        "bin": "[0.6,0.7)",
+        "count": 35,
+        "mean_pred_prob": 0.6443527034350804,
+        "empirical_pos_rate": 0.42857142857142855
+      },
+      {
+        "bin": "[0.7,0.8)",
+        "count": 5,
+        "mean_pred_prob": 0.7218470215797425,
+        "empirical_pos_rate": 0.6
+      },
+      {
+        "bin": "[0.8,0.9)",
+        "count": 0,
+        "mean_pred_prob": 0.0,
+        "empirical_pos_rate": 0.0
+      },
+      {
+        "bin": "[0.9,1.0]",
+        "count": 0,
+        "mean_pred_prob": 0.0,
+        "empirical_pos_rate": 0.0
+      }
+    ]
+  },
+  "after": {
+    "brier": 0.005063746238062249,
+    "ece": 0.00044148401552668797,
+    "mean_pred_prob": 0.006643359083682299,
+    "bins": [
+      {
+        "bin": "[0.0,0.1)",
+        "count": 46974,
+        "mean_pred_prob": 0.0010207777650866443,
+        "empirical_pos_rate": 0.0009579767530974581
+      },
+      {
+        "bin": "[0.1,0.2)",
+        "count": 207,
+        "mean_pred_prob": 0.12717765983608034,
+        "empirical_pos_rate": 0.15942028985507245
+      },
+      {
+        "bin": "[0.2,0.3)",
+        "count": 437,
+        "mean_pred_prob": 0.25953380910155427,
+        "empirical_pos_rate": 0.2608695652173913
+      },
+      {
+        "bin": "[0.3,0.4)",
+        "count": 261,
+        "mean_pred_prob": 0.30882352590560913,
+        "empirical_pos_rate": 0.3371647509578544
+      },
+      {
+        "bin": "[0.4,0.5)",
+        "count": 115,
+        "mean_pred_prob": 0.4137931168079376,
+        "empirical_pos_rate": 0.391304347826087
+      },
+      {
+        "bin": "[0.5,0.6)",
+        "count": 6,
+        "mean_pred_prob": 0.5,
+        "empirical_pos_rate": 0.6666666666666666
+      },
+      {
+        "bin": "[0.6,0.7)",
+        "count": 0,
+        "mean_pred_prob": 0.0,
+        "empirical_pos_rate": 0.0
+      },
+      {
+        "bin": "[0.7,0.8)",
+        "count": 0,
+        "mean_pred_prob": 0.0,
+        "empirical_pos_rate": 0.0
+      },
+      {
+        "bin": "[0.8,0.9)",
+        "count": 0,
+        "mean_pred_prob": 0.0,
+        "empirical_pos_rate": 0.0
+      },
+      {
+        "bin": "[0.9,1.0]",
+        "count": 0,
+        "mean_pred_prob": 0.0,
+        "empirical_pos_rate": 0.0
+      }
+    ]
+  }
+}

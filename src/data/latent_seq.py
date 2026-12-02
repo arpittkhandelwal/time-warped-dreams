@@ -23,6 +23,8 @@ class EpisodeLatents:
     rewards: np.ndarray  # (T_post,) float32
     tile_event: np.ndarray  # (T_post,) float32
     done_terminated: np.ndarray  # (T_post,) float32
+    source: str = "v1"
+    skip_frames: int = 50
 
 
 def load_active_dims(active_dims_path: Path) -> list[int]:
@@ -37,6 +39,7 @@ def load_split_episodes(
     episode_ids: list[int],
     active_dims: list[int],
     max_steps: int = 1000,
+    source: str = "v1",
 ) -> list[EpisodeLatents]:
     """Load post-skip latent episodes for a split into RAM (~100 MB total)."""
     episodes: list[EpisodeLatents] = []
@@ -74,9 +77,57 @@ def load_split_episodes(
                 rewards=rewards_all[skip_frames:].astype(np.float32, copy=True),
                 tile_event=tile_all[skip_frames:].astype(np.float32, copy=True),
                 done_terminated=done_terminated[skip_frames:],
+                source=source,
+                skip_frames=skip_frames,
             )
         )
     return episodes
+
+
+def load_v1_v2_splits(
+    splits_path: Path,
+    latents_v1_dir: Path,
+    latents_r2_dir: Optional[Path],
+    active_dims: list[int],
+    max_episodes: Optional[int] = None,
+) -> dict[str, list[EpisodeLatents]]:
+    """Load episodes from either ``splits.json`` (v1) or ``splits_v2.json`` (v1 + r2)."""
+    with open(splits_path, "r", encoding="utf-8") as f:
+        splits = json.load(f)
+
+    if "train_v1" in splits:
+        assert latents_r2_dir is not None, "latents_r2_dir required for splits_v2.json"
+        tr_v1_ids = [int(x) for x in splits["train_v1"]]
+        va_v1_ids = [int(x) for x in splits["val_v1"]]
+        tr_r2_ids = [int(x) for x in splits["train_r2"]]
+        va_r2_ids = [int(x) for x in splits["val_r2"]]
+        if max_episodes is not None:
+            tr_v1_ids = tr_v1_ids[:max_episodes]
+            va_v1_ids = va_v1_ids[: max(1, max_episodes // 10)]
+            tr_r2_ids = tr_r2_ids[:max_episodes]
+            va_r2_ids = va_r2_ids[: max(1, max_episodes // 10)]
+
+        tr_v1 = load_split_episodes(latents_v1_dir, tr_v1_ids, active_dims, source="v1")
+        va_v1 = load_split_episodes(latents_v1_dir, va_v1_ids, active_dims, source="v1")
+        tr_r2 = load_split_episodes(latents_r2_dir, tr_r2_ids, active_dims, source="r2")
+        va_r2 = load_split_episodes(latents_r2_dir, va_r2_ids, active_dims, source="r2")
+        return {
+            "train": tr_v1 + tr_r2,
+            "val_all": va_v1 + va_r2,
+            "val_v1": va_v1,
+            "val_r2": va_r2,
+        }
+
+    tr_ids = [int(x) for x in splits["train"]]
+    va_ids = [int(x) for x in splits["val"]]
+    if max_episodes is not None:
+        n_val = max(1, int(round(max_episodes * 0.1)))
+        n_train = max(1, max_episodes - n_val)
+        tr_ids = tr_ids[:n_train]
+        va_ids = va_ids[:n_val]
+    tr = load_split_episodes(latents_v1_dir, tr_ids, active_dims, source="v1")
+    va = load_split_episodes(latents_v1_dir, va_ids, active_dims, source="v1")
+    return {"train": tr, "val_all": va, "val_v1": va, "val_r2": []}
 
 
 class LatentSequenceDataset(Dataset):

@@ -1,0 +1,20 @@
+{
+  "checkpoint": "checkpoints/vae/vae_best.pt",
+  "r2_val": {
+    "on_road_frames": 17073,
+    "off_road_frames": 30427,
+    "on_road_sse_mean": 20.135799407958984,
+    "off_road_sse_mean": 13.439396858215332,
+    "on_to_off_sse_ratio": 1.4982665978533276,
+    "road_pixel_iou_mean": 0.7996492327234446
+  },
+  "v1_val": {
+    "on_road_frames": 7130,
+    "off_road_frames": 87098,
+    "on_road_sse_mean": 19.099205017089844,
+    "off_road_sse_mean": 12.333634376525879,
+    "on_to_off_sse_ratio": 1.5485463922491987,
+    "road_pixel_iou_mean": 0.7801324630640378
+  },
+  "trigger_retrain": false
+}

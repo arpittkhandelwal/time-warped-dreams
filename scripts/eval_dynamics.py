@@ -1,4 +1,4 @@
-"""Model-agnostic dynamics evaluation: NLL references, fair 16-sample drift, and calibration."""
+"""Model-agnostic dynamics evaluation for v1/v2 splits, on-road subsets, and calibration."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import matplotlib
 
@@ -20,18 +20,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.calibration import IsotonicCalibrator
 from src.data.latent_seq import (
     EpisodeLatents,
     LatentSequenceDataset,
     compute_train_baselines,
     compute_train_gaussian_stats,
     load_active_dims,
-    load_split_episodes,
+    load_v1_v2_splits,
 )
 from src.eval_utils import evaluate_teacher_forced, score_ensemble_rollouts
 from src.models.base import DynamicsModel
 from src.models.mdn_rnn import MDNRNN
 from src.models.vae import resolve_device
+from src.road_utils import compute_on_road_mask
 from src.utils import ensure_dir, resolve_path, set_seed, setup_logger
 
 REPORT_HORIZONS = (1, 5, 10, 25, 50, 100, 200)
@@ -79,6 +81,40 @@ def sample_rollout_windows(
     return windows
 
 
+def sample_onroad_rollout_windows(
+    val_episodes: list[EpisodeLatents],
+    rollouts_v1_dir: Path,
+    rollouts_r2_dir: Path,
+    total_len: int,
+    min_onroad_steps: int,
+    num_windows: int,
+    seed: int,
+) -> tuple[list[tuple[EpisodeLatents, int]], int]:
+    """Sample val windows (len ``total_len``) having >= ``min_onroad_steps`` on-road frames."""
+    candidates: list[tuple[EpisodeLatents, int]] = []
+    for ep in val_episodes:
+        if len(ep.mu) < total_len:
+            continue
+        r_dir = rollouts_r2_dir if ep.source == "r2" else rollouts_v1_dir
+        with np.load(r_dir / f"episode_{ep.episode_id:05d}.npz") as d:
+            obs_post = d["obs"][ep.skip_frames :]
+        on_road, _ = compute_on_road_mask(obs_post)
+        max_start = len(ep.mu) - total_len
+        for s in range(0, max_start + 1, 25):
+            if int(np.sum(on_road[s : s + total_len])) >= min_onroad_steps:
+                candidates.append((ep, s))
+
+    total_candidates = len(candidates)
+    if total_candidates == 0:
+        raise ValueError(f"No val windows of len {total_len} have >= {min_onroad_steps} on-road steps.")
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(total_candidates)
+    pick_n = min(num_windows, total_candidates)
+    chosen = [candidates[int(idx)] for idx in perm[:pick_n]]
+    return chosen, total_candidates
+
+
 def summarize_curve_dict(curves: dict[str, np.ndarray]) -> dict[str, Any]:
     """Summarize ``(W, H)`` metric matrices into mean curves and target horizon values."""
     out: dict[str, Any] = {}
@@ -108,7 +144,7 @@ def evaluate_stochastic_baselines(
     targets = mu_batch[:, context_len:]  # (W, H, D)
     w, h, d = targets.shape
 
-    last_ctx = mu_batch[:, context_len - 1 : context_len, :]  # (W, 1, D)
+    last_ctx = mu_batch[:, context_len - 1 : context_len, :]
     det_persist_mse = np.mean((last_ctx - targets) ** 2, axis=-1)
 
     mean_mu = train_stats["mean_mu"]
@@ -117,13 +153,11 @@ def evaluate_stochastic_baselines(
 
     det_mean_mse = np.mean((mean_mu[np.newaxis, np.newaxis, :] - targets) ** 2, axis=-1)
 
-    # 16-sample Persistence + Gaussian-residual random walk
     eps_rw = rng.standard_normal((w, num_samples, h, d)).astype(np.float32)
     steps_rw = eps_rw * std_mu_res[np.newaxis, np.newaxis, np.newaxis, :]
     rw_samples = last_ctx[:, np.newaxis, :, :] + np.cumsum(steps_rw, axis=2)
     rw_scores = score_ensemble_rollouts(rw_samples, targets)
 
-    # 16-sample Data-marginal Gaussian
     eps_mg = rng.standard_normal((w, num_samples, h, d)).astype(np.float32)
     mg_samples = (
         mean_mu[np.newaxis, np.newaxis, np.newaxis, :]
@@ -148,6 +182,8 @@ def evaluate_model_rollouts(
     tau: float,
     device: torch.device,
     seed: int,
+    calibrator: Optional[IsotonicCalibrator] = None,
+    mean_tile_bonus: float = 3.5053,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run ``num_samples`` independent open-loop rollouts per window for drift & reward cal."""
     set_seed(seed)
@@ -159,18 +195,17 @@ def evaluate_model_rollouts(
     a_batch = torch.from_numpy(
         np.stack([ep.actions[s : s + total_len] for ep, s in windows], axis=0)
     ).to(device)
-    targets_np = mu_batch[:, context_len:].cpu().numpy()  # (W, H, D)
+    targets_np = mu_batch[:, context_len:].cpu().numpy()
 
     w_count = mu_batch.shape[0]
     d_dim = mu_batch.shape[2]
 
-    # Warm up hidden state deterministically over K=10 real context frames
     ctx_state = model.init_state(w_count, device)
     with torch.no_grad():
         for t in range(context_len - 1):
             out = model.step(mu_batch[:, t], a_batch[:, t], ctx_state, tau=tau)
             ctx_state = out.state_next
-        # Tile context state and last context latent across M samples in parallel
+
         last_ctx_z = mu_batch[:, context_len - 1].unsqueeze(1).expand(w_count, num_samples, d_dim).reshape(
             w_count * num_samples, d_dim
         )
@@ -214,16 +249,22 @@ def evaluate_model_rollouts(
 
     rew_mat = np.stack(rew_trajs, axis=2)  # (W, M, H)
     tile_mat = np.stack(tile_prob_trajs, axis=2)  # (W, M, H)
-    cum_rew_per_win = rew_mat.sum(axis=2).mean(axis=1)  # (W,)
-    exp_tiles_per_win = tile_mat.sum(axis=2).mean(axis=1)  # (W,)
-    pred_tiles_05_per_win = (tile_mat >= 0.5).sum(axis=2).mean(axis=1)
+    tile_cal_mat = calibrator.predict(tile_mat) if calibrator is not None else tile_mat
+    exp_tile_rew_mat = tile_cal_mat * mean_tile_bonus - 0.1
+
+    cum_head_per_win = rew_mat.sum(axis=2).mean(axis=1)
+    cum_exp_tile_per_win = exp_tile_rew_mat.sum(axis=2).mean(axis=1)
+    exp_tiles_raw_per_win = tile_mat.sum(axis=2).mean(axis=1)
+    exp_tiles_cal_per_win = tile_cal_mat.sum(axis=2).mean(axis=1)
 
     cal_summary = {
-        "dream_mean_cum_reward": float(cum_rew_per_win.mean()),
-        "dream_std_cum_reward": float(cum_rew_per_win.std()),
-        "dream_mean_expected_tiles": float(exp_tiles_per_win.mean()),
-        "dream_std_expected_tiles": float(exp_tiles_per_win.std()),
-        "dream_mean_pred_tiles_05": float(pred_tiles_05_per_win.mean()),
+        "dream_head_mean_cum_reward": float(cum_head_per_win.mean()),
+        "dream_head_std_cum_reward": float(cum_head_per_win.std()),
+        "dream_expected_tile_mean_cum_reward": float(cum_exp_tile_per_win.mean()),
+        "dream_expected_tile_std_cum_reward": float(cum_exp_tile_per_win.std()),
+        "dream_mean_expected_tiles_raw": float(exp_tiles_raw_per_win.mean()),
+        "dream_mean_expected_tiles_cal": float(exp_tiles_cal_per_win.mean()),
+        "dream_std_expected_tiles_cal": float(exp_tiles_cal_per_win.std()),
     }
     return drift_summary, cal_summary
 
@@ -242,6 +283,8 @@ def evaluate_single_checkpoint(
     num_samples: int,
     device: torch.device,
     eval_seed: int,
+    calibrator: Optional[IsotonicCalibrator] = None,
+    mean_tile_bonus: float = 3.5053,
 ) -> dict[str, Any]:
     """Evaluate one checkpoint for teacher-forced NLL/calibration + 16-sample drift."""
     model, ckpt = load_dynamics_model(model_type, ckpt_path, device)
@@ -287,12 +330,21 @@ def evaluate_single_checkpoint(
             tau=tau,
             device=device,
             seed=eval_seed,
+            calibrator=calibrator,
+            mean_tile_bonus=mean_tile_bonus,
         )
         drift_by_tau[f"tau_{tau}"] = d_res
         reward_cal_by_tau[f"tau_{tau}"] = {
             **r_res,
-            "dream_minus_real_reward": float(r_res["dream_mean_cum_reward"] - real_rew.mean()),
-            "dream_minus_real_tiles": float(r_res["dream_mean_expected_tiles"] - real_tiles.mean()),
+            "real_minus_dream_expected_tile_reward": float(
+                real_rew.mean() - r_res["dream_expected_tile_mean_cum_reward"]
+            ),
+            "real_minus_dream_head_reward": float(
+                real_rew.mean() - r_res["dream_head_mean_cum_reward"]
+            ),
+            "real_minus_dream_tiles_cal": float(
+                real_tiles.mean() - r_res["dream_mean_expected_tiles_cal"]
+            ),
         }
 
     return {
@@ -317,7 +369,7 @@ def evaluate_single_checkpoint(
 
 
 def aggregate_seed_reports(
-    reports: list[dict[str, Any]], baselines: dict[str, Any]
+    reports: list[dict[str, Any]], baselines: dict[str, Any], subset_name: str
 ) -> dict[str, Any]:
     """Aggregate one-step, calibration, and fair multi-sample drift across seeds."""
     def mean_std(vals: list[float]) -> dict[str, float]:
@@ -347,7 +399,6 @@ def aggregate_seed_reports(
         k: mean_std([r["one_step_and_events"][k] for r in reports]) for k in scalar_keys
     }
 
-    # Aggregate 10-bin reliability table weighted by per-seed bin counts
     num_bins = len(reports[0]["one_step_and_events"]["tile_reliability_bins"])
     rel_agg = []
     for b in range(num_bins):
@@ -370,7 +421,6 @@ def aggregate_seed_reports(
         )
     one_step_agg["tile_reliability_bins"] = rel_agg  # type: ignore[assignment]
 
-    # Aggregate drift curves for each tau and metric
     drift_agg: dict[str, Any] = {}
     for tau_key in ("tau_0.1", "tau_0.5", "tau_1.0"):
         drift_agg[tau_key] = {}
@@ -391,7 +441,6 @@ def aggregate_seed_reports(
                 },
             }
 
-    # Aggregate reward calibration
     rew_cal_agg: dict[str, Any] = {
         "real_mean_cum_reward": reports[0]["reward_calibration"]["real_mean_cum_reward"],
         "real_std_cum_reward": reports[0]["reward_calibration"]["real_std_cum_reward"],
@@ -402,15 +451,18 @@ def aggregate_seed_reports(
         rew_cal_agg[tau_key] = {
             k: mean_std([r["reward_calibration"][tau_key][k] for r in reports])
             for k in (
-                "dream_mean_cum_reward",
-                "dream_mean_expected_tiles",
-                "dream_mean_pred_tiles_05",
-                "dream_minus_real_reward",
-                "dream_minus_real_tiles",
+                "dream_head_mean_cum_reward",
+                "dream_expected_tile_mean_cum_reward",
+                "dream_mean_expected_tiles_raw",
+                "dream_mean_expected_tiles_cal",
+                "real_minus_dream_expected_tile_reward",
+                "real_minus_dream_head_reward",
+                "real_minus_dream_tiles_cal",
             )
         }
 
     return {
+        "subset": subset_name,
         "model_type": reports[0]["model_type"],
         "seeds": [r["seed"] for r in reports],
         "best_epochs": [r["best_epoch"] for r in reports],
@@ -424,18 +476,17 @@ def aggregate_seed_reports(
     }
 
 
-def plot_drift_summary(summary: dict[str, Any], out_path: Path) -> None:
+def plot_drift_summary(summary: dict[str, Any], out_path: Path, title_suffix: str) -> None:
     """Plot 4-panel fair drift comparison (h=1..200) across seeds & baselines."""
     fig, axes = plt.subplots(2, 2, figsize=(14.0, 9.5))
     h_grid = np.arange(1, 201)
 
     panels = [
         ("single_mse", "Single-Sample MSE (raw)"),
-        ("mean_mse", "16-Sample Ensemble Mean MSE (fair vs Mean Latent)"),
+        ("mean_mse", "16-Sample Ensemble Mean MSE"),
         ("energy_score", "Energy Score (16 samples, lower = better)"),
         ("pred_nll", "Predictive Diagonal-Gaussian NLL (16 samples)"),
     ]
-
     model_styles = [
         ("tau_0.1", "LSTM-MDN tau=0.1", "#1f77b4", "-"),
         ("tau_0.5", "LSTM-MDN tau=0.5", "#2ca02c", "-"),
@@ -471,7 +522,10 @@ def plot_drift_summary(summary: dict[str, Any], out_path: Path) -> None:
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8)
 
-    fig.suptitle("Stage 2.5 Fair Open-Loop Evaluation (200 fixed val windows, 16 rollouts/window)", fontsize=13)
+    fig.suptitle(
+        f"Fair Open-Loop Evaluation ({title_suffix}: {summary['num_windows']} windows, 16 rollouts/window)",
+        fontsize=13,
+    )
     fig.tight_layout()
     ensure_dir(out_path.parent)
     fig.savefig(out_path, dpi=150)
@@ -479,21 +533,32 @@ def plot_drift_summary(summary: dict[str, Any], out_path: Path) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse CLI arguments for Stage 2.5 evaluation."""
-    parser = argparse.ArgumentParser(description="Evaluate dynamics models across seeds.")
+    """Parse CLI arguments for dynamics evaluation."""
+    parser = argparse.ArgumentParser(description="Evaluate dynamics models across seeds and subsets.")
     parser.add_argument("--model-type", type=str, default="lstm_mdn")
     parser.add_argument(
         "--checkpoints",
         nargs="+",
         default=[
-            "checkpoints/mdn_rnn/seed42/mdn_rnn_best.pt",
-            "checkpoints/mdn_rnn/seed43/mdn_rnn_best.pt",
-            "checkpoints/mdn_rnn/seed44/mdn_rnn_best.pt",
+            "checkpoints/mdn_rnn_v2/seed42/mdn_rnn_best.pt",
+            "checkpoints/mdn_rnn_v2/seed43/mdn_rnn_best.pt",
+            "checkpoints/mdn_rnn_v2/seed44/mdn_rnn_best.pt",
         ],
     )
     parser.add_argument("--latents-dir", type=str, default="data/latents")
-    parser.add_argument("--splits-file", type=str, default="data/splits.json")
+    parser.add_argument("--latents-r2-dir", type=str, default="data/latents_r2")
+    parser.add_argument("--rollouts-dir", type=str, default="data/rollouts")
+    parser.add_argument("--rollouts-r2-dir", type=str, default="data/rollouts_r2")
+    parser.add_argument("--splits-file", type=str, default="data/splits_v2.json")
     parser.add_argument("--active-dims-file", type=str, default="data/active_dims.json")
+    parser.add_argument("--calibrator", type=str, default="checkpoints/mdn_rnn_v2/tile_calibrator_r2.json")
+    parser.add_argument(
+        "--eval-subset",
+        type=str,
+        default="all",
+        choices=("all", "r2", "onroad", "v1"),
+    )
+    parser.add_argument("--min-onroad-steps", type=int, default=50)
     parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--context-len", type=int, default=10)
@@ -501,14 +566,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-rollouts", type=int, default=200)
     parser.add_argument("--num-samples", type=int, default=16)
     parser.add_argument("--out-dir", type=str, default="results")
-    parser.add_argument("--prefix", type=str, default="baseline_lstm")
+    parser.add_argument("--prefix", type=str, default="baseline_lstm_v2_all")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--eval-seed", type=int, default=42)
     return parser.parse_args()
 
 
 def main() -> None:
-    """Evaluate all checkpoints on unified 200-window protocol and save JSONs + plot."""
+    """Evaluate checkpoints on the chosen val subset and write JSONs + drift plot."""
     args = parse_args()
     logger = setup_logger("eval_dynamics")
     set_seed(args.eval_seed)
@@ -517,22 +582,64 @@ def main() -> None:
     out_dir = ensure_dir(resolve_path(args.out_dir))
     active_dims = load_active_dims(resolve_path(args.active_dims_file))
 
-    with open(resolve_path(args.splits_file), "r", encoding="utf-8") as f:
-        splits = json.load(f)
-    train_ids = [int(x) for x in splits["train"]]
-    val_ids = [int(x) for x in splits["val"]]
-
-    train_episodes = load_split_episodes(resolve_path(args.latents_dir), train_ids, active_dims)
-    val_episodes = load_split_episodes(resolve_path(args.latents_dir), val_ids, active_dims)
+    loaded = load_v1_v2_splits(
+        splits_path=resolve_path(args.splits_file),
+        latents_v1_dir=resolve_path(args.latents_dir),
+        latents_r2_dir=resolve_path(args.latents_r2_dir),
+        active_dims=active_dims,
+    )
+    train_episodes = loaded["train"]
     _, train_mean_reward = compute_train_baselines(train_episodes)
     train_stats = compute_train_gaussian_stats(train_episodes)
 
-    windows = sample_rollout_windows(
-        val_episodes=val_episodes,
-        total_len=args.context_len + args.horizon,
-        num_windows=args.num_rollouts,
-        seed=args.eval_seed,
-    )
+    calibrator: Optional[IsotonicCalibrator] = None
+    mean_tile_bonus = 3.5053
+    if args.calibrator:
+        cal_path = resolve_path(args.calibrator)
+        if cal_path.exists():
+            with open(cal_path, "r", encoding="utf-8") as f:
+                cal_payload = json.load(f)
+            calibrator = IsotonicCalibrator.from_dict(cal_payload)
+            mean_tile_bonus = float(cal_payload.get("mean_tile_bonus", mean_tile_bonus))
+            logger.info("Loaded calibrator from %s (mean_tile_bonus=%.4f)", cal_path, mean_tile_bonus)
+
+    if args.eval_subset == "r2":
+        val_episodes = loaded["val_r2"]
+    elif args.eval_subset == "v1":
+        val_episodes = loaded["val_v1"]
+    else:
+        val_episodes = loaded["val_all"]
+
+    total_len = args.context_len + args.horizon
+    if args.eval_subset == "onroad":
+        windows, total_candidates = sample_onroad_rollout_windows(
+            val_episodes=val_episodes,
+            rollouts_v1_dir=resolve_path(args.rollouts_dir),
+            rollouts_r2_dir=resolve_path(args.rollouts_r2_dir),
+            total_len=total_len,
+            min_onroad_steps=args.min_onroad_steps,
+            num_windows=args.num_rollouts,
+            seed=args.eval_seed,
+        )
+        # Filter one-step val episodes to only those contributing >=1 on-road window
+        ep_keys = {(ep.source, ep.episode_id) for ep, _ in windows}
+        eval_one_step_eps = [ep for ep in val_episodes if (ep.source, ep.episode_id) in ep_keys]
+        logger.info(
+            "On-road subset: selected %d windows from %d candidates (>=%d on-road steps) across %d val eps",
+            len(windows),
+            total_candidates,
+            args.min_onroad_steps,
+            len(eval_one_step_eps),
+        )
+    else:
+        windows = sample_rollout_windows(
+            val_episodes=val_episodes,
+            total_len=total_len,
+            num_windows=args.num_rollouts,
+            seed=args.eval_seed,
+        )
+        eval_one_step_eps = val_episodes
+
     baselines = evaluate_stochastic_baselines(
         windows=windows,
         context_len=args.context_len,
@@ -548,7 +655,7 @@ def main() -> None:
         report = evaluate_single_checkpoint(
             model_type=args.model_type,
             ckpt_path=ckpt_path,
-            val_episodes=val_episodes,
+            val_episodes=eval_one_step_eps,
             train_stats=train_stats,
             train_mean_reward=train_mean_reward,
             windows=windows,
@@ -559,6 +666,8 @@ def main() -> None:
             num_samples=args.num_samples,
             device=device,
             eval_seed=args.eval_seed,
+            calibrator=calibrator,
+            mean_tile_bonus=mean_tile_bonus,
         )
         report["baselines"] = baselines
         reports.append(report)
@@ -569,28 +678,29 @@ def main() -> None:
             json.dump(report, f, indent=2)
 
         os_m = report["one_step_and_events"]
+        rc = report["reward_calibration"]
         logger.info(
-            "Seed %d (ep %d): val_NLL=%.4f (marg=%.4f, pers=%.4f) | rew_MSE=%.4f (ratio=%.3f) | "
-            "tile PR-AUC=%.4f mean_pred=%.5f actual=%.5f",
+            "[%s] Seed %d (ep %d): val_NLL=%.4f | rew_MSE=%.4f (ratio=%.3f) | "
+            "tile PR-AUC=%.4f | real_rew=%.2f vs dream_exp_tile(tau=0.5)=%.2f (tau=1.0)=%.2f",
+            args.eval_subset,
             seed_id,
             report["best_epoch"],
             os_m["mdn_nll"],
-            os_m["ref_marginal_gaussian_nll"],
-            os_m["ref_persistence_gaussian_nll"],
             os_m["reward_mse"],
             os_m["reward_mse_ratio"],
             os_m["tile_pr_auc"],
-            os_m["tile_mean_pred_prob"],
-            os_m["tile_pos_rate"],
+            rc["real_mean_cum_reward"],
+            rc["tau_0.5"]["dream_expected_tile_mean_cum_reward"],
+            rc["tau_1.0"]["dream_expected_tile_mean_cum_reward"],
         )
 
-    summary = aggregate_seed_reports(reports, baselines=baselines)
+    summary = aggregate_seed_reports(reports, baselines=baselines, subset_name=args.eval_subset)
     summary_path = out_dir / f"{args.prefix}_summary.json"
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
     plot_path = out_dir / f"{args.prefix}_drift.png"
-    plot_drift_summary(summary, plot_path)
+    plot_drift_summary(summary, plot_path, title_suffix=args.eval_subset)
     logger.info("Saved summary -> %s and plot -> %s", summary_path, plot_path)
 
 

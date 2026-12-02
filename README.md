@@ -113,3 +113,28 @@ pip install -r requirements.txt
    ```bash
    python src/dream_env.py --dynamics-ckpt checkpoints/mdn_rnn/seed42/mdn_rnn_best.pt
    ```
+
+## Stage 2.6: Coverage Diagnosis, Round-2 Road-Following Data & v2 Baseline
+
+- **Baseline coverage finding**: In Round 1 (smoothed random policy), only `8.37%` of post-skip frames (`t >= 50`) are on the road (`71.74%` of post-skip tile events occur in `50 <= t < 100`).
+- **Round-2 collection** (`500` episodes, `seed=100000`, `50%` pixel-centroid road follower, `30%` follower + 5–20 step random kicks, `20%` smoothed random -> `data/rollouts_r2/`):
+  ```bash
+  python src/collect_data.py --policy mix --episodes 500 --max-steps 1000 --seed 100000 --out data/rollouts_r2 --num-workers 4
+  ```
+- **VAE road check**: Evaluated the existing VAE (`checkpoints/vae/vae_best.pt`) on Round-2 val (`on_road_SSE=20.14`, `off_road_SSE=13.44`, ratio `1.50x`, `road_IoU=0.7996 >= 0.70`), so no VAE retraining was triggered; encoded Round-2 into `data/latents_r2/` and built stratified `data/splits_v2.json` (`900/100` v1 + `450/50` r2).
+  ```bash
+  python scripts/build_splits_v2.py
+  python scripts/check_vae_road.py
+  python scripts/encode_latents.py --checkpoint checkpoints/vae/vae_best.pt --rollouts-dir data/rollouts_r2 --out data/latents_r2 --splits-file ""
+  ```
+- **v2 Baseline training, isotonic tile calibrator (`DreamEnv` `expected_tile` reward mode), and 3-subset evaluation (`all`, `r2`, `onroad`)**:
+  ```bash
+  for SEED in 42 43 44; do
+    python -u scripts/train_mdn_rnn.py --splits-file data/splits_v2.json --epochs 150 --patience 8 --batch-size 64 --lr 1e-3 --seq-len 64 --max-done-pos-weight 100.0 --device mps --seed $SEED --out checkpoints/mdn_rnn_v2/seed$SEED
+  done
+  python scripts/calibrate_tile_head.py --checkpoint checkpoints/mdn_rnn_v2/seed43/mdn_rnn_best.pt --splits-file data/splits_v2.json --val-key val_r2 --out checkpoints/mdn_rnn_v2/tile_calibrator_r2.json --report-out results/tile_calibration_v2.json
+  python scripts/eval_dynamics.py --eval-subset all --prefix baseline_lstm_v2_all
+  python scripts/eval_dynamics.py --eval-subset r2 --prefix baseline_lstm_v2_r2
+  python scripts/eval_dynamics.py --eval-subset onroad --prefix baseline_lstm_v2_onroad
+  python src/dream_env.py --dynamics-ckpt checkpoints/mdn_rnn_v2/seed43/mdn_rnn_best.pt --splits-file data/splits_v2.json --calibrator checkpoints/mdn_rnn_v2/tile_calibrator_r2.json --on-road-r2 --out-dir results/dream_v2
+  ```

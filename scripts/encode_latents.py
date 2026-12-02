@@ -165,13 +165,13 @@ def main() -> None:
 
     ckpt_path = resolve_path(args.checkpoint)
     rollouts_dir = resolve_path(args.rollouts_dir)
-    splits_path = resolve_path(args.splits_file)
     out_dir = ensure_dir(resolve_path(args.out))
-
     val_id_set: set[int] = set()
-    if splits_path.exists():
-        with open(splits_path, "r", encoding="utf-8") as f:
-            val_id_set = {int(x) for x in json.load(f)["val"]}
+    if args.splits_file:
+        splits_path = resolve_path(args.splits_file)
+        if splits_path.exists():
+            with open(splits_path, "r", encoding="utf-8") as f:
+                val_id_set = {int(x) for x in json.load(f).get("val", [])}
 
     ckpt = torch.load(ckpt_path, map_location=device)
     z_dim = int(ckpt.get("z_dim", 32))

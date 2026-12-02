@@ -19,11 +19,18 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.calibration import IsotonicCalibrator
 from src.collect_data import SmoothedRandomPolicy
-from src.data.latent_seq import EpisodeLatents, load_active_dims, load_split_episodes
+from src.data.latent_seq import (
+    EpisodeLatents,
+    load_active_dims,
+    load_split_episodes,
+    load_v1_v2_splits,
+)
 from src.models.base import DynamicsModel
 from src.models.mdn_rnn import MDNRNN
 from src.models.vae import ConvVAE, resolve_device
+from src.road_utils import compute_on_road_mask
 from src.utils import ensure_dir, resolve_path, set_seed, setup_logger
 
 
@@ -40,7 +47,13 @@ class DreamEnv:
         context_steps: int = 10,
         seed: int = 0,
         device: Optional[torch.device] = None,
+        reward_mode: str = "expected_tile",
+        sample_tile_reward: bool = False,
+        tile_calibrator: Optional[IsotonicCalibrator] = None,
+        mean_tile_bonus: float = 3.5035,
     ) -> None:
+        if reward_mode not in ("head", "expected_tile"):
+            raise ValueError(f"Unsupported reward_mode: {reward_mode}")
         self.model = model
         self.train_episodes = [
             ep for ep in train_episodes if len(ep.mu) > context_steps
@@ -54,6 +67,10 @@ class DreamEnv:
         self.context_steps = int(context_steps)
         self.device = device or next(model.parameters()).device  # type: ignore[arg-type]
         self.rng = np.random.default_rng(seed)
+        self.reward_mode = reward_mode
+        self.sample_tile_reward = bool(sample_tile_reward)
+        self.tile_calibrator = tile_calibrator
+        self.mean_tile_bonus = float(mean_tile_bonus)
 
         self._z: Optional[torch.Tensor] = None  # (1, D)
         self._state: Any = None
@@ -69,16 +86,24 @@ class DreamEnv:
         return self._state.squeeze(0)
 
     def reset(
-        self, seed: Optional[int] = None
+        self,
+        seed: Optional[int] = None,
+        episode: Optional[EpisodeLatents] = None,
+        start_step: Optional[int] = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Sample a real TRAIN start slice, warm up hidden state, and return z_0."""
+        """Sample a real TRAIN start slice (or use provided one), warm up state, return z_0."""
         if seed is not None:
             self.rng = np.random.default_rng(seed)
 
-        ep_idx = int(self.rng.integers(0, len(self.train_episodes)))
-        ep = self.train_episodes[ep_idx]
-        max_start = len(ep.mu) - (self.context_steps + 1)
-        start = int(self.rng.integers(0, max_start + 1)) if max_start > 0 else 0
+        if episode is None:
+            ep_idx = int(self.rng.integers(0, len(self.train_episodes)))
+            ep = self.train_episodes[ep_idx]
+        else:
+            ep = episode
+        start = start_step
+        if start is None:
+            max_start = len(ep.mu) - (self.context_steps + 1)
+            start = int(self.rng.integers(0, max_start + 1)) if max_start > 0 else 0
 
         self._state = self.model.init_state(batch_size=1, device=self.device)
         with torch.no_grad():
@@ -127,9 +152,23 @@ class DreamEnv:
         self._state = out.state_next
         self.steps += 1
 
-        reward = float(out.reward.item())
+        head_reward = float(out.reward.item())
         done_prob = float(out.done_prob.item())
         tile_prob = float(out.tile_prob.item())
+        tile_prob_cal = (
+            self.tile_calibrator.predict_scalar(tile_prob)
+            if self.tile_calibrator is not None
+            else tile_prob
+        )
+        if self.reward_mode == "head":
+            reward = head_reward
+        else:
+            if self.sample_tile_reward:
+                hit = 1.0 if float(self.rng.random()) < tile_prob_cal else 0.0
+                reward = hit * self.mean_tile_bonus - 0.1
+            else:
+                reward = tile_prob_cal * self.mean_tile_bonus - 0.1
+
         terminated = bool(done_prob >= self.done_threshold)
         truncated = bool(self.steps >= self.max_steps)
 
@@ -137,6 +176,8 @@ class DreamEnv:
         info = {
             "hidden_state": self.hidden_state.detach().cpu().numpy(),
             "tile_prob": tile_prob,
+            "tile_prob_calibrated": tile_prob_cal,
+            "head_reward": head_reward,
             "done_prob": done_prob,
         }
         if out.uncertainty is not None:
@@ -185,24 +226,83 @@ def save_filmstrip(
     plt.close(fig)
 
 
+def pick_onroad_r2_starts(
+    train_episodes: list[EpisodeLatents],
+    rollouts_r2_dir: Path,
+    context_steps: int = 10,
+    num_starts: int = 3,
+    seed: int = 42,
+) -> list[tuple[EpisodeLatents, int]]:
+    """Pick ``num_starts`` on-road follower start slices from ``train_r2``."""
+    with open(rollouts_r2_dir / "manifest.json", "r", encoding="utf-8") as f:
+        ep_modes = json.load(f)["episodes"]
+
+    r2_followers = [
+        ep
+        for ep in train_episodes
+        if ep.source == "r2"
+        and ep_modes.get(f"episode_{ep.episode_id:05d}.npz") == "follower"
+        and len(ep.mu) > context_steps + 50
+    ]
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(r2_followers))
+    chosen: list[tuple[EpisodeLatents, int]] = []
+    for idx in perm:
+        ep = r2_followers[int(idx)]
+        with np.load(rollouts_r2_dir / f"episode_{ep.episode_id:05d}.npz") as d:
+            obs_post = d["obs"][ep.skip_frames :]
+        on_road, _ = compute_on_road_mask(obs_post)
+        # Look for t0 in [context_steps, 150] where car is solidly on-road
+        valid_t0 = [
+            t0
+            for t0 in range(context_steps, min(150, len(on_road)))
+            if bool(on_road[t0]) and bool(on_road[t0 - 1])
+        ]
+        if valid_t0:
+            t0 = int(valid_t0[len(valid_t0) // 3])
+            chosen.append((ep, t0 - context_steps))
+            if len(chosen) == num_starts:
+                break
+    return chosen
+
+
 def run_sanity_check(
     dynamics_ckpt: Path,
     vae_ckpt: Path,
     latents_dir: Path,
+    latents_r2_dir: Path,
+    rollouts_r2_dir: Path,
     splits_path: Path,
     active_dims_path: Path,
     out_dir: Path,
     device: torch.device,
     seed: int = 42,
+    reward_mode: str = "expected_tile",
+    sample_tile_reward: bool = False,
+    calibrator_path: Optional[Path] = None,
+    on_road_r2_filmstrip: bool = False,
 ) -> None:
-    """Roll out 20x200 dreams at tau=0.5/1.0/1.2 and save filmstrips for tau=0.5 and 1.0."""
+    """Roll out 20x200 dreams at tau=0.5/1.0/1.2 and save filmstrips."""
     logger = setup_logger("dream_env")
     set_seed(seed)
 
     active_dims = load_active_dims(active_dims_path)
-    with open(splits_path, "r", encoding="utf-8") as f:
-        train_ids = [int(x) for x in json.load(f)["train"]]
-    train_episodes = load_split_episodes(latents_dir, train_ids, active_dims)
+    loaded = load_v1_v2_splits(
+        splits_path=splits_path,
+        latents_v1_dir=latents_dir,
+        latents_r2_dir=latents_r2_dir,
+        active_dims=active_dims,
+    )
+    train_episodes = loaded["train"]
+
+    tile_calibrator: Optional[IsotonicCalibrator] = None
+    mean_tile_bonus = 3.5053
+    if calibrator_path is not None and calibrator_path.exists():
+        with open(calibrator_path, "r", encoding="utf-8") as f:
+            cal_data = json.load(f)
+        tile_calibrator = IsotonicCalibrator.from_dict(cal_data)
+        mean_tile_bonus = float(cal_data.get("mean_tile_bonus", mean_tile_bonus))
+        logger.info("Loaded tile calibrator from %s (mean_tile_bonus=%.4f)", calibrator_path, mean_tile_bonus)
 
     dyn_ckpt = torch.load(dynamics_ckpt, map_location=device)
     model = MDNRNN(
@@ -231,6 +331,10 @@ def run_sanity_check(
             max_steps=dream_steps,
             seed=seed,
             device=device,
+            reward_mode=reward_mode,
+            sample_tile_reward=sample_tile_reward,
+            tile_calibrator=tile_calibrator,
+            mean_tile_bonus=mean_tile_bonus,
         )
         abs_z_curves = np.zeros((num_dreams, dream_steps + 1), dtype=np.float64)
         cum_rewards: list[float] = []
@@ -286,6 +390,41 @@ def run_sanity_check(
             save_filmstrip(vae, saved_trajs, active_dims, device, filmstrip_path, tau=tau)
             logger.info("Saved dream filmstrip -> %s", filmstrip_path)
 
+    if on_road_r2_filmstrip:
+        onroad_starts = pick_onroad_r2_starts(
+            train_episodes=train_episodes,
+            rollouts_r2_dir=rollouts_r2_dir,
+            context_steps=10,
+            num_starts=3,
+            seed=seed,
+        )
+        env = DreamEnv(
+            model=model,
+            train_episodes=train_episodes,
+            tau=0.5,
+            max_steps=200,
+            seed=seed,
+            device=device,
+            reward_mode=reward_mode,
+            sample_tile_reward=sample_tile_reward,
+            tile_calibrator=tile_calibrator,
+            mean_tile_bonus=mean_tile_bonus,
+        )
+        onroad_trajs: list[np.ndarray] = []
+        for idx, (ep, start_step) in enumerate(onroad_starts):
+            z, _ = env.reset(seed=seed + 500 + idx, episode=ep, start_step=start_step)
+            policy = SmoothedRandomPolicy(np.random.default_rng(seed + 2000 + idx))
+            traj = [z]
+            for _ in range(200):
+                z, _, terminated, truncated, _ = env.step(policy.sample_action())
+                traj.append(z)
+                if terminated or truncated:
+                    break
+            onroad_trajs.append(np.stack(traj, axis=0))
+        onroad_path = out_dir / "dream_v2_onroad_filmstrip_tau0.5.png"
+        save_filmstrip(vae, onroad_trajs, active_dims, device, onroad_path, tau=0.5)
+        logger.info("Saved on-road follower dream filmstrip -> %s", onroad_path)
+
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for DreamEnv sanity checks."""
@@ -293,9 +432,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dynamics-ckpt", type=str, default="checkpoints/mdn_rnn/seed42/mdn_rnn_best.pt")
     parser.add_argument("--vae-ckpt", type=str, default="checkpoints/vae/vae_best.pt")
     parser.add_argument("--latents-dir", type=str, default="data/latents")
+    parser.add_argument("--latents-r2-dir", type=str, default="data/latents_r2")
+    parser.add_argument("--rollouts-r2-dir", type=str, default="data/rollouts_r2")
     parser.add_argument("--splits-file", type=str, default="data/splits.json")
     parser.add_argument("--active-dims-file", type=str, default="data/active_dims.json")
     parser.add_argument("--out-dir", type=str, default="results")
+    parser.add_argument("--calibrator", type=str, default="checkpoints/mdn_rnn/seed42/tile_calibrator.json")
+    parser.add_argument("--reward-mode", type=str, default="expected_tile", choices=("head", "expected_tile"))
+    parser.add_argument("--sample-tile-reward", action="store_true")
+    parser.add_argument("--on-road-r2", action="store_true")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -303,13 +448,20 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
+    cal_path = resolve_path(args.calibrator) if args.calibrator else None
     run_sanity_check(
         dynamics_ckpt=resolve_path(args.dynamics_ckpt),
         vae_ckpt=resolve_path(args.vae_ckpt),
         latents_dir=resolve_path(args.latents_dir),
+        latents_r2_dir=resolve_path(args.latents_r2_dir),
+        rollouts_r2_dir=resolve_path(args.rollouts_r2_dir),
         splits_path=resolve_path(args.splits_file),
         active_dims_path=resolve_path(args.active_dims_file),
         out_dir=resolve_path(args.out_dir),
         device=resolve_device(args.device),
         seed=args.seed,
+        reward_mode=args.reward_mode,
+        sample_tile_reward=args.sample_tile_reward,
+        calibrator_path=cal_path,
+        on_road_r2_filmstrip=args.on_road_r2,
     )

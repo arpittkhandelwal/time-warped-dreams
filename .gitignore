@@ -8,8 +8,10 @@ __pycache__/
 
 # Data & generated artifacts
 data/rollouts/
+data/rollouts_r2/
 data/cache/
 data/latents/
+data/latents_r2/
 checkpoints/
 logs/
 *.npz
