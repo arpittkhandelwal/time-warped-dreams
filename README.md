@@ -50,19 +50,27 @@ pip install -r requirements.txt
    python src/preprocess.py
    ```
 
-3. **Train the Conv-VAE** (`64x64x3`, `z=32`, ~4.35M params; crops bottom 12 HUD rows & skips 50 zoom-in frames):
+3. **Build the preprocessed frame cache** (crops bottom 12 HUD rows, skips 50 zoom-in frames, resizes to `64x64`, saves `uint8` split memmaps to `data/cache/`; use `--frame-stride 2` to halve disk/epoch time):
 
-   - Smoke test (1 epoch on 50 episodes):
+   ```bash
+   python scripts/build_cache.py --frame-stride 2
+   ```
+
+4. **Train the Conv-VAE** (`64x64x3`, `z=32`, ~4.35M params):
+
+   - Smoke test (1 epoch on 50 episodes via lazy `.npz` path):
      ```bash
      python scripts/train_vae.py --epochs 1 --max-episodes 50
      ```
-   - Full training (e.g., 10 epochs):
+   - Full training from the memmap cache (wrapped in `nohup` + `caffeinate`):
      ```bash
-     python scripts/train_vae.py --epochs 10 --batch-size 128 --lr 1e-4 --beta 1.0 --out checkpoints/vae
+     mkdir -p logs
+     nohup caffeinate -dims python -u scripts/train_vae.py --epochs 3 --batch-size 128 --lr 1e-4 --beta 1.0 --seed 42 --device mps --out checkpoints/vae > logs/vae_train.log 2>&1 < /dev/null &
+     tail -f logs/vae_train.log
      ```
 
-4. **Encode all 1,000 episodes to latent `(mu, logvar)` trajectories**:
+5. **Encode all 1,000 episodes to latent `(mu, logvar)` trajectories** (plus val-set KL diagnostics and worst-8 reconstruction grid):
 
    ```bash
-   python scripts/encode_latents.py --checkpoint checkpoints/vae/vae_best.pt --out data/latents
+   python scripts/encode_latents.py --checkpoint checkpoints/vae/vae_best.pt --out data/latents --worst-out checkpoints/vae/recon_worst_val.png
    ```

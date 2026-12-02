@@ -1,12 +1,19 @@
-"""Encode all CarRacing rollout episodes into latent (mu, logvar) trajectories."""
+"""Encode all CarRacing rollout episodes into latent (mu, logvar) trajectories and evaluate val."""
 
 from __future__ import annotations
 
 import argparse
+import heapq
+import json
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from tqdm import tqdm
@@ -16,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.models.vae import ConvVAE, resolve_device
-from src.preprocess import DEFAULT_PREPROCESS_CONFIG, preprocess_frames
+from src.preprocess import DEFAULT_PREPROCESS_CONFIG, extract_episode_id, preprocess_frames
 from src.utils import ensure_dir, resolve_path, setup_logger
 
 
@@ -25,22 +32,73 @@ def encode_episode_frames(
     obs: np.ndarray,
     batch_size: int,
     device: torch.device,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Preprocess and encode all frames in an episode into ``(mu, logvar)`` float32."""
+    compute_recon_errors: bool = False,
+) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Preprocess and encode all frames in an episode into ``(mu, logvar, frame_sse)``."""
     # Keep all T frames when encoding latents; skip_zoom=False
     proc = preprocess_frames(obs, config=DEFAULT_PREPROCESS_CONFIG, skip_zoom=False)
     tensor_nchw = torch.from_numpy(proc).permute(0, 3, 1, 2).float()
 
     mus: list[np.ndarray] = []
     logvars: list[np.ndarray] = []
+    sses: list[np.ndarray] = []
     with torch.no_grad():
         for i in range(0, len(tensor_nchw), batch_size):
             batch = tensor_nchw[i : i + batch_size].to(device)
             mu, logvar = model.encode(batch)
             mus.append(mu.cpu().numpy().astype(np.float32, copy=False))
             logvars.append(logvar.cpu().numpy().astype(np.float32, copy=False))
+            if compute_recon_errors:
+                recon = model.decode(mu)
+                sse = torch.sum((recon - batch) ** 2, dim=(1, 2, 3))
+                sses.append(sse.cpu().numpy().astype(np.float32, copy=False))
 
-    return np.concatenate(mus, axis=0), np.concatenate(logvars, axis=0)
+    sse_arr = np.concatenate(sses, axis=0) if compute_recon_errors else None
+    return np.concatenate(mus, axis=0), np.concatenate(logvars, axis=0), sse_arr
+
+
+def save_worst_recon_grid(
+    model: ConvVAE,
+    worst_items: list[tuple[float, Path, int]],
+    device: torch.device,
+    out_path: Path,
+) -> None:
+    """Save 2x8 comparison grid for the 8 val frames with highest reconstruction error."""
+    worst_sorted = sorted(worst_items, key=lambda item: item[0], reverse=True)
+    originals: list[np.ndarray] = []
+    labels: list[str] = []
+
+    for sse, ep_path, t_idx in worst_sorted:
+        with np.load(ep_path) as data:
+            frame = data["obs"][t_idx]
+        proc = preprocess_frames(frame, config=DEFAULT_PREPROCESS_CONFIG, skip_zoom=False)
+        originals.append(proc)
+        labels.append(f"ep{extract_episode_id(ep_path)} t={t_idx}\nSSE={sse:.1f}")
+
+    orig_arr = np.stack(originals, axis=0)
+    x = torch.from_numpy(orig_arr).permute(0, 3, 1, 2).float().to(device)
+    model.eval()
+    with torch.no_grad():
+        mu, _ = model.encode(x)
+        recon_arr = model.decode(mu).cpu().permute(0, 2, 3, 1).numpy()
+
+    n = len(originals)
+    fig, axes = plt.subplots(2, n, figsize=(2.1 * n, 4.6))
+    for i in range(n):
+        axes[0, i].imshow(np.clip(orig_arr[i], 0.0, 1.0))
+        axes[0, i].set_title(labels[i], fontsize=8)
+        axes[0, i].axis("off")
+
+        axes[1, i].imshow(np.clip(recon_arr[i], 0.0, 1.0))
+        axes[1, i].axis("off")
+        if i == 0:
+            axes[1, i].set_title("Recon", fontsize=9)
+
+    fig.suptitle("Top 8 Highest-Error Validation Reconstructions", fontsize=12)
+    fig.tight_layout()
+    ensure_dir(out_path.parent)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,10 +119,22 @@ def parse_args() -> argparse.Namespace:
         help="Input directory of raw rollout .npz files (default: data/rollouts).",
     )
     parser.add_argument(
+        "--splits-file",
+        type=str,
+        default="data/splits.json",
+        help="Episode train/val split JSON path for val diagnostics (default: data/splits.json).",
+    )
+    parser.add_argument(
         "--out",
         type=str,
         default="data/latents",
         help="Output directory for latent .npz files (default: data/latents).",
+    )
+    parser.add_argument(
+        "--worst-out",
+        type=str,
+        default="checkpoints/vae/recon_worst_val.png",
+        help="Output PNG for top-8 highest reconstruction error val frames.",
     )
     parser.add_argument(
         "--batch-size",
@@ -88,21 +158,34 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    """Encode all episodes and report per-dimension latent stats & disk size."""
+    """Encode all episodes and report val-set latent stats, KL collapse, and worst recon grid."""
     args = parse_args()
     logger = setup_logger("encode_latents")
     device = resolve_device(args.device)
 
     ckpt_path = resolve_path(args.checkpoint)
     rollouts_dir = resolve_path(args.rollouts_dir)
+    splits_path = resolve_path(args.splits_file)
     out_dir = ensure_dir(resolve_path(args.out))
+
+    val_id_set: set[int] = set()
+    if splits_path.exists():
+        with open(splits_path, "r", encoding="utf-8") as f:
+            val_id_set = {int(x) for x in json.load(f)["val"]}
 
     ckpt = torch.load(ckpt_path, map_location=device)
     z_dim = int(ckpt.get("z_dim", 32))
     model = ConvVAE(z_dim=z_dim).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
-    logger.info("Loaded checkpoint %s (epoch=%s) onto %s", ckpt_path, ckpt.get("epoch"), device)
+    logger.info(
+        "Loaded checkpoint %s (epoch=%s, val_recon=%.2f, val_kl=%.2f) onto %s",
+        ckpt_path,
+        ckpt.get("epoch"),
+        float(ckpt.get("val_recon", float("nan"))),
+        float(ckpt.get("val_kl", float("nan"))),
+        device,
+    )
 
     rollout_files = sorted(rollouts_dir.glob("*.npz"))
     if not rollout_files:
@@ -110,22 +193,32 @@ def main() -> None:
 
     skip_frames = int(DEFAULT_PREPROCESS_CONFIG.skip_zoom_frames)
 
-    # Running accumulators in float64 for global per-dimension posterior diagnostics
-    total_frames = 0
-    mu_sum = np.zeros(z_dim, dtype=np.float64)
-    mu_sq_sum = np.zeros(z_dim, dtype=np.float64)
-    kl_sum = np.zeros(z_dim, dtype=np.float64)
+    # Track global post-zoom stats and val-set post-zoom stats separately
+    val_frames = 0
+    val_mu_sum = np.zeros(z_dim, dtype=np.float64)
+    val_mu_sq_sum = np.zeros(z_dim, dtype=np.float64)
+    val_kl_sum = np.zeros(z_dim, dtype=np.float64)
+    val_sse_sum = 0.0
+    # Min-heap of (sse, ep_id, path, t_idx) keeping top-8 worst val frames
+    worst_heap: list[tuple[float, int, Path, int]] = []
     total_bytes = 0
 
     for path in tqdm(rollout_files, desc="Encoding rollouts", unit="ep"):
+        ep_id = extract_episode_id(path)
+        is_val = ep_id in val_id_set
+
         with np.load(path) as data:
             obs = data["obs"]
             actions = data["actions"].astype(np.float32, copy=False)
             rewards = data["rewards"].astype(np.float32, copy=False)
             dones = data["dones"].astype(bool, copy=False)
 
-        mu, logvar = encode_episode_frames(
-            model=model, obs=obs, batch_size=args.batch_size, device=device
+        mu, logvar, sse_arr = encode_episode_frames(
+            model=model,
+            obs=obs,
+            batch_size=args.batch_size,
+            device=device,
+            compute_recon_errors=is_val,
         )
 
         # Event labels for later Neural CDE step-size correlation analysis
@@ -150,20 +243,28 @@ def main() -> None:
         os.replace(tmp_path, out_path)
         total_bytes += out_path.stat().st_size
 
-        # Exclude initial zoom-in frames from posterior collapse diagnostics
-        eval_slice = slice(skip_frames, None) if len(mu) > skip_frames else slice(0, None)
-        mu_eval = mu[eval_slice].astype(np.float64)
-        lv_eval = logvar[eval_slice].astype(np.float64)
-        total_frames += len(mu_eval)
-        mu_sum += mu_eval.sum(axis=0)
-        mu_sq_sum += np.square(mu_eval).sum(axis=0)
-        kl_per_frame = -0.5 * (1.0 + lv_eval - np.square(mu_eval) - np.exp(lv_eval))
-        kl_sum += kl_per_frame.sum(axis=0)
+        if is_val and len(mu) > skip_frames:
+            mu_eval = mu[skip_frames:].astype(np.float64)
+            lv_eval = logvar[skip_frames:].astype(np.float64)
+            val_frames += len(mu_eval)
+            val_mu_sum += mu_eval.sum(axis=0)
+            val_mu_sq_sum += np.square(mu_eval).sum(axis=0)
+            kl_per_frame = -0.5 * (1.0 + lv_eval - np.square(mu_eval) - np.exp(lv_eval))
+            val_kl_sum += kl_per_frame.sum(axis=0)
 
-    mu_mean = mu_sum / total_frames
-    mu_std = np.sqrt(np.maximum(mu_sq_sum / total_frames - np.square(mu_mean), 0.0))
-    kl_mean = kl_sum / total_frames
-    collapsed_dims = np.where(kl_mean < 0.05)[0].tolist()
+            if sse_arr is not None:
+                sse_eval = sse_arr[skip_frames:]
+                val_sse_sum += float(np.sum(sse_eval, dtype=np.float64))
+                top_k = min(8, len(sse_eval))
+                top_local = np.argpartition(sse_eval, -top_k)[-top_k:]
+                for local_idx in top_local:
+                    t_idx = int(local_idx) + skip_frames
+                    err = float(sse_eval[local_idx])
+                    entry = (err, ep_id, path, t_idx)
+                    if len(worst_heap) < 8:
+                        heapq.heappush(worst_heap, entry)
+                    elif err > worst_heap[0][0]:
+                        heapq.heapreplace(worst_heap, entry)
 
     logger.info(
         "Encoded %d episodes -> %s (total size: %.2f MB)",
@@ -171,19 +272,40 @@ def main() -> None:
         out_dir,
         total_bytes / (1024.0 * 1024.0),
     )
-    logger.info("Per-dimension latent stats (post-zoom frames=%d):", total_frames)
-    for dim in range(z_dim):
-        logger.info(
-            "  z[%02d]: mean=%+.4f  std=%.4f  mean_KL=%.4f",
-            dim,
-            mu_mean[dim],
-            mu_std[dim],
-            kl_mean[dim],
+
+    if val_frames > 0:
+        val_mu_mean = val_mu_sum / val_frames
+        val_mu_std = np.sqrt(
+            np.maximum(val_mu_sq_sum / val_frames - np.square(val_mu_mean), 0.0)
         )
-    logger.info(
-        "Potential posterior collapse dims (mean_KL < 0.05): %s",
-        collapsed_dims if collapsed_dims else "None",
-    )
+        val_kl_mean = val_kl_sum / val_frames
+        collapsed_dims = np.where(val_kl_mean < 0.05)[0].tolist()
+
+        logger.info(
+            "Validation set summary (post-zoom frames=%d): mean_recon_SSE=%.2f, total_mean_KL=%.2f",
+            val_frames,
+            val_sse_sum / val_frames,
+            float(val_kl_mean.sum()),
+        )
+        for dim in range(z_dim):
+            logger.info(
+                "  val z[%02d]: mean=%+.4f  std=%.4f  mean_KL=%.4f",
+                dim,
+                val_mu_mean[dim],
+                val_mu_std[dim],
+                val_kl_mean[dim],
+            )
+        logger.info(
+            "Val dims with mean_KL < 0.05: count=%d, dims=%s",
+            len(collapsed_dims),
+            collapsed_dims if collapsed_dims else "None",
+        )
+
+        if worst_heap:
+            worst_out = resolve_path(args.worst_out)
+            worst_items = [(err, p, t) for err, _, p, t in worst_heap]
+            save_worst_recon_grid(model, worst_items, device, worst_out)
+            logger.info("Saved worst-8 validation reconstructions -> %s", worst_out)
 
 
 if __name__ == "__main__":
