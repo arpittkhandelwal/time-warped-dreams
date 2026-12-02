@@ -1,4 +1,4 @@
-"""Model-agnostic dynamics evaluation: one-step NLL, open-loop drift, and tile-event AUC."""
+"""Model-agnostic dynamics evaluation, trivial baselines, and multi-seed aggregation."""
 
 from __future__ import annotations
 
@@ -23,9 +23,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.data.latent_seq import (
     EpisodeLatents,
     LatentSequenceDataset,
+    compute_train_baselines,
     load_active_dims,
     load_split_episodes,
 )
+from src.eval_utils import evaluate_teacher_forced
 from src.models.base import DynamicsModel
 from src.models.mdn_rnn import MDNRNN
 from src.models.vae import resolve_device
@@ -53,115 +55,6 @@ def load_dynamics_model(
     raise ValueError(f"Unsupported model_type: {resolved_type}")
 
 
-def compute_roc_auc(labels: np.ndarray, scores: np.ndarray) -> float:
-    """Compute exact ROC-AUC via rank averaging (no external dependencies)."""
-    y = np.asarray(labels, dtype=bool)
-    pos_count = int(np.sum(y))
-    neg_count = int(len(y) - pos_count)
-    if pos_count == 0 or neg_count == 0:
-        return float("nan")
-
-    order = np.argsort(scores, kind="mergesort")
-    sorted_scores = scores[order]
-    ranks = np.empty_like(sorted_scores, dtype=np.float64)
-
-    # Average ranks for ties
-    n = len(sorted_scores)
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_scores[j] == sorted_scores[i]:
-            j += 1
-        avg_rank = 0.5 * (i + j - 1) + 1.0
-        ranks[i:j] = avg_rank
-        i = j
-
-    pos_ranks_sum = float(np.sum(ranks[y[order]]))
-    auc = (pos_ranks_sum - pos_count * (pos_count + 1) / 2.0) / (pos_count * neg_count)
-    return float(auc)
-
-
-def evaluate_one_step_and_events(
-    model: DynamicsModel,
-    val_episodes: list[EpisodeLatents],
-    seq_len: int,
-    batch_size: int,
-    done_pos_weight: float,
-    device: torch.device,
-) -> dict[str, float]:
-    """Evaluate one-step NLL, auxiliary losses, and tile_event P/R/F1/AUC."""
-    val_ds = LatentSequenceDataset(
-        val_episodes,
-        seq_len=seq_len,
-        seed=0,
-        deterministic=True,
-        val_stride=seq_len,
-    )
-    loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
-
-    total_steps = 0
-    mdn_sum = 0.0
-    rew_sum = 0.0
-    tile_bce_sum = 0.0
-    done_bce_sum = 0.0
-    all_tile_probs: list[np.ndarray] = []
-    all_tile_targets: list[np.ndarray] = []
-
-    with torch.no_grad():
-        for batch in loader:
-            z_in = batch["z_in"].to(device)
-            a_in = batch["a_in"].to(device)
-            z_target = batch["z_target"].to(device)
-            tile_target = batch["tile_target"].to(device)
-            reward_target = batch["reward_target"].to(device)
-            done_target = batch["done_target"].to(device)
-
-            out = model.evaluate_sequence(
-                z_seq=z_in,
-                action_seq=a_in,
-                z_target=z_target,
-                tile_target=tile_target,
-                reward_target=reward_target,
-                done_target=done_target,
-                done_pos_weight=done_pos_weight,
-            )
-
-            n = z_in.shape[0] * z_in.shape[1]
-            total_steps += n
-            mdn_sum += float(out["mdn_nll"].item()) * n
-            rew_sum += float(out["reward_mse"].item()) * n
-            tile_bce_sum += float(out["tile_bce"].item()) * n
-            done_bce_sum += float(out["done_bce"].item()) * n
-
-            all_tile_probs.append(out["tile_prob"].cpu().numpy().ravel())
-            all_tile_targets.append(tile_target.cpu().numpy().ravel())
-
-    probs = np.concatenate(all_tile_probs)
-    targets = np.concatenate(all_tile_targets) > 0.5
-    preds = probs >= 0.5
-
-    tp = int(np.sum(preds & targets))
-    fp = int(np.sum(preds & ~targets))
-    fn = int(np.sum(~preds & targets))
-    precision = tp / max(tp + fp, 1)
-    recall = tp / max(tp + fn, 1)
-    f1 = 2.0 * precision * recall / max(precision + recall, 1e-12)
-    auc = compute_roc_auc(targets, probs)
-
-    return {
-        "val_steps": float(total_steps),
-        "val_mdn_nll": mdn_sum / total_steps,
-        "val_reward_mse": rew_sum / total_steps,
-        "val_tile_bce": tile_bce_sum / total_steps,
-        "val_done_bce": done_bce_sum / total_steps,
-        "tile_pos_rate": float(np.mean(targets)),
-        "tile_precision": float(precision),
-        "tile_recall": float(recall),
-        "tile_f1": float(f1),
-        "tile_roc_auc": float(auc),
-    }
-
-
 def sample_rollout_windows(
     val_episodes: list[EpisodeLatents],
     total_len: int,
@@ -175,13 +68,50 @@ def sample_rollout_windows(
         raise ValueError(f"No validation episodes have length >= {total_len}.")
 
     windows: list[tuple[EpisodeLatents, int]] = []
-    # Spread evenly across val episodes first, then sample additional starts if needed
     for i in range(num_windows):
         ep = eligible[i % len(eligible)]
         max_start = len(ep.mu) - total_len
         start = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
         windows.append((ep, start))
     return windows
+
+
+def evaluate_trivial_baselines(
+    windows: list[tuple[EpisodeLatents, int]],
+    context_len: int,
+    horizon: int,
+    train_mean_mu: np.ndarray,
+) -> dict[str, dict[str, Any]]:
+    """Compute persistence (z_{t+h}=z_t) and predict-mean-latent MSE vs horizon."""
+    total_len = context_len + horizon
+    mu_batch = np.stack([ep.mu[s : s + total_len] for ep, s in windows], axis=0)
+    targets = mu_batch[:, context_len:]  # (W, H, D)
+
+    # Persistence: repeat last context frame mu[:, context_len - 1]
+    last_ctx = mu_batch[:, context_len - 1 : context_len, :]
+    persist_mse = np.mean((last_ctx - targets) ** 2, axis=-1)  # (W, H)
+
+    # Mean latent predictor: repeat train-split per-dim mean mu
+    mean_pred = train_mean_mu[np.newaxis, np.newaxis, :]
+    mean_mse = np.mean((mean_pred - targets) ** 2, axis=-1)  # (W, H)
+
+    def summarize(mse_mat: np.ndarray) -> dict[str, Any]:
+        m = mse_mat.mean(axis=0)
+        s = mse_mat.std(axis=0)
+        return {
+            "mse_mean": [float(x) for x in m],
+            "mse_std": [float(x) for x in s],
+            "mse_h1": float(m[0]),
+            "mse_h10": float(m[min(9, horizon - 1)]),
+            "mse_h25": float(m[min(24, horizon - 1)]),
+            "mse_h50": float(m[min(49, horizon - 1)]),
+            "mse_h200": float(m[-1]),
+        }
+
+    return {
+        "persistence": summarize(persist_mse),
+        "mean_latent": summarize(mean_mse),
+    }
 
 
 def evaluate_open_loop_drift(
@@ -197,7 +127,6 @@ def evaluate_open_loop_drift(
     set_seed(seed)
     total_len = context_len + horizon
 
-    # Batch all windows together for fast open-loop rollout on device
     mu_batch = torch.from_numpy(
         np.stack([ep.mu[s : s + total_len] for ep, s in windows], axis=0)
     ).to(device)
@@ -209,12 +138,10 @@ def evaluate_open_loop_drift(
     state = model.init_state(batch_size, device)
 
     with torch.no_grad():
-        # Warm up hidden state using K real context steps (z_t = real mu_t)
         for t in range(context_len):
             out = model.step(mu_batch[:, t], a_batch[:, t], state, tau=tau)
             state = out.state_next
 
-        # At the end of context (step context_len - 1), out.z_next predicts step context_len
         z_curr = out.z_next
         horizon_mse: list[np.ndarray] = []
 
@@ -228,7 +155,6 @@ def evaluate_open_loop_drift(
                 state = out.state_next
                 z_curr = out.z_next
 
-    # Shape: (num_windows, horizon)
     mse_matrix = np.stack(horizon_mse, axis=1)
     mean_curve = mse_matrix.mean(axis=0)
     std_curve = mse_matrix.std(axis=0)
@@ -243,36 +169,204 @@ def evaluate_open_loop_drift(
         "mse_h1": float(mean_curve[0]),
         "mse_h10": float(mean_curve[min(9, horizon - 1)]),
         "mse_h25": float(mean_curve[min(24, horizon - 1)]),
-        "mse_h50": float(mean_curve[-1]),
+        "mse_h50": float(mean_curve[min(49, horizon - 1)]),
+        "mse_h200": float(mean_curve[-1]),
         "mse_overall_mean": float(mean_curve.mean()),
     }
 
 
-def plot_open_loop_drift(
-    drift_results: list[dict[str, Any]], out_path: Path
-) -> None:
-    """Plot open-loop latent MSE vs horizon with ±1 std bands."""
-    fig, ax = plt.subplots(figsize=(8.5, 5.0))
-    colors = ["#1f77b4", "#d62728", "#2ca02c"]
+def evaluate_single_checkpoint(
+    model_type: str,
+    ckpt_path: Path,
+    train_episodes: list[EpisodeLatents],
+    val_episodes: list[EpisodeLatents],
+    train_mean_mu: np.ndarray,
+    train_mean_reward: float,
+    seq_len: int,
+    batch_size: int,
+    context_len: int,
+    num_rollouts: int,
+    device: torch.device,
+    eval_seed: int,
+) -> dict[str, Any]:
+    """Evaluate one checkpoint for one-step, event, H=50, and H=200 drift."""
+    model, ckpt = load_dynamics_model(model_type, ckpt_path, device)
+    done_pos_weight = float(ckpt.get("done_pos_weight", 1.0))
 
-    for res, color in zip(drift_results, colors):
-        horizons = np.arange(1, res["horizon"] + 1)
-        mean = np.asarray(res["mse_mean"], dtype=np.float64)
-        std = np.asarray(res["mse_std"], dtype=np.float64)
-        ax.plot(horizons, mean, label=f"tau={res['tau']:.1f}", color=color, linewidth=2.0)
-        ax.fill_between(
-            horizons,
-            np.maximum(mean - std, 0.0),
-            mean + std,
-            color=color,
-            alpha=0.18,
+    val_ds = LatentSequenceDataset(
+        val_episodes,
+        seq_len=seq_len,
+        seed=0,
+        deterministic=True,
+        val_stride=seq_len,
+    )
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    one_step = evaluate_teacher_forced(
+        model=model,
+        val_loader=val_loader,
+        done_pos_weight=done_pos_weight,
+        device=device,
+        constant_reward_pred=train_mean_reward,
+        compute_full_event_metrics=True,
+    )
+
+    # H=50 evaluation (tau in {0.1, 0.5, 1.0} + trivial baselines)
+    windows_50 = sample_rollout_windows(
+        val_episodes=val_episodes,
+        total_len=context_len + 50,
+        num_windows=num_rollouts,
+        seed=eval_seed,
+    )
+    baselines_50 = evaluate_trivial_baselines(
+        windows_50, context_len=context_len, horizon=50, train_mean_mu=train_mean_mu
+    )
+    drift_50 = {
+        f"tau_{tau}": evaluate_open_loop_drift(
+            model, windows_50, context_len, 50, tau, device, eval_seed
         )
+        for tau in (0.1, 0.5, 1.0)
+    }
 
-    ax.set_xlabel("Open-loop Horizon h (steps)")
-    ax.set_ylabel("Latent MSE (mean ± 1 std over windows)")
-    ax.set_title("Open-Loop Rollout Drift (K=10 context, H=50 predicted)")
-    ax.grid(True, alpha=0.3)
-    ax.legend()
+    # H=200 evaluation (tau in {0.5, 1.0} + trivial baselines)
+    windows_200 = sample_rollout_windows(
+        val_episodes=val_episodes,
+        total_len=context_len + 200,
+        num_windows=num_rollouts,
+        seed=eval_seed + 100,
+    )
+    baselines_200 = evaluate_trivial_baselines(
+        windows_200, context_len=context_len, horizon=200, train_mean_mu=train_mean_mu
+    )
+    drift_200 = {
+        f"tau_{tau}": evaluate_open_loop_drift(
+            model, windows_200, context_len, 200, tau, device, eval_seed
+        )
+        for tau in (0.5, 1.0)
+    }
+
+    return {
+        "model_type": ckpt.get("model_type", model_type),
+        "seed": int(ckpt.get("seed", eval_seed)),
+        "checkpoint": str(ckpt_path),
+        "best_epoch": int(ckpt.get("epoch", -1)),
+        "z_dim": int(ckpt["z_dim"]),
+        "num_parameters": int(model.count_parameters()),  # type: ignore[attr-defined]
+        "one_step_and_events": one_step,
+        "open_loop_h50": {
+            **drift_50,
+            **baselines_50,
+        },
+        "open_loop_h200": {
+            **drift_200,
+            **baselines_200,
+        },
+    }
+
+
+def aggregate_seed_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute mean and std across per-seed evaluation reports."""
+    def mean_std(vals: list[float]) -> dict[str, float]:
+        arr = np.asarray(vals, dtype=np.float64)
+        return {"mean": float(arr.mean()), "std": float(arr.std())}
+
+    scalar_keys = [
+        "mdn_nll",
+        "reward_mse",
+        "constant_reward_mse",
+        "reward_mse_ratio",
+        "tile_bce",
+        "done_bce",
+        "tile_pr_auc",
+        "tile_roc_auc",
+        "tile_best_threshold",
+        "tile_best_precision",
+        "tile_best_recall",
+        "tile_best_f1",
+    ]
+    one_step_agg = {
+        k: mean_std([r["one_step_and_events"][k] for r in reports]) for k in scalar_keys
+    }
+
+    def agg_drift_block(block_key: str, method_keys: list[str]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for mkey in method_keys:
+            curves = np.stack([r[block_key][mkey]["mse_mean"] for r in reports], axis=0)
+            out[mkey] = {
+                "mse_mean": [float(x) for x in curves.mean(axis=0)],
+                "mse_std": [float(x) for x in curves.std(axis=0)],
+                "mse_h1": mean_std([r[block_key][mkey]["mse_h1"] for r in reports]),
+                "mse_h10": mean_std([r[block_key][mkey]["mse_h10"] for r in reports]),
+                "mse_h25": mean_std([r[block_key][mkey]["mse_h25"] for r in reports]),
+                "mse_h50": mean_std([r[block_key][mkey]["mse_h50"] for r in reports]),
+                "mse_h200": mean_std([r[block_key][mkey]["mse_h200"] for r in reports]),
+            }
+        return out
+
+    return {
+        "model_type": reports[0]["model_type"],
+        "seeds": [r["seed"] for r in reports],
+        "best_epochs": [r["best_epoch"] for r in reports],
+        "num_parameters": reports[0]["num_parameters"],
+        "one_step_and_events": one_step_agg,
+        "open_loop_h50": agg_drift_block(
+            "open_loop_h50",
+            ["tau_0.1", "tau_0.5", "tau_1.0", "persistence", "mean_latent"],
+        ),
+        "open_loop_h200": agg_drift_block(
+            "open_loop_h200",
+            ["tau_0.5", "tau_1.0", "persistence", "mean_latent"],
+        ),
+    }
+
+
+def plot_drift_summary(summary: dict[str, Any], out_path: Path) -> None:
+    """Plot H=50 and H=200 open-loop drift curves (mean ± std) with trivial baselines."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2))
+
+    styles_50 = [
+        ("tau_0.1", "LSTM-MDN tau=0.1", "#1f77b4", "-"),
+        ("tau_0.5", "LSTM-MDN tau=0.5", "#2ca02c", "-"),
+        ("tau_1.0", "LSTM-MDN tau=1.0", "#d62728", "-"),
+        ("persistence", "Persistence (z_t)", "#7f7f7f", "--"),
+        ("mean_latent", "Mean Latent", "#111111", ":"),
+    ]
+    h50 = np.arange(1, 51)
+    for key, label, color, ls in styles_50:
+        blk = summary["open_loop_h50"][key]
+        m = np.asarray(blk["mse_mean"], dtype=np.float64)
+        s = np.asarray(blk["mse_std"], dtype=np.float64)
+        ax1.plot(h50, m, label=label, color=color, linestyle=ls, linewidth=2.0)
+        if np.any(s > 0):
+            ax1.fill_between(h50, np.maximum(m - s, 0.0), m + s, color=color, alpha=0.16)
+
+    ax1.set_title("Open-Loop Drift (K=10 context, H=50)")
+    ax1.set_xlabel("Horizon h (steps)")
+    ax1.set_ylabel("Latent MSE (mean ± std across seeds)")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend(fontsize=8)
+
+    styles_200 = [
+        ("tau_0.5", "LSTM-MDN tau=0.5", "#2ca02c", "-"),
+        ("tau_1.0", "LSTM-MDN tau=1.0", "#d62728", "-"),
+        ("persistence", "Persistence (z_t)", "#7f7f7f", "--"),
+        ("mean_latent", "Mean Latent", "#111111", ":"),
+    ]
+    h200 = np.arange(1, 201)
+    for key, label, color, ls in styles_200:
+        blk = summary["open_loop_h200"][key]
+        m = np.asarray(blk["mse_mean"], dtype=np.float64)
+        s = np.asarray(blk["mse_std"], dtype=np.float64)
+        ax2.plot(h200, m, label=label, color=color, linestyle=ls, linewidth=2.0)
+        if np.any(s > 0):
+            ax2.fill_between(h200, np.maximum(m - s, 0.0), m + s, color=color, alpha=0.16)
+
+    ax2.set_title("Long-Horizon Open-Loop Drift (K=10 context, H=200)")
+    ax2.set_xlabel("Horizon h (steps)")
+    ax2.set_ylabel("Latent MSE (mean ± std across seeds)")
+    ax2.grid(True, alpha=0.3)
+    ax2.legend(fontsize=8)
+
     fig.tight_layout()
     ensure_dir(out_path.parent)
     fig.savefig(out_path, dpi=150)
@@ -280,14 +374,18 @@ def plot_open_loop_drift(
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse CLI arguments for dynamics evaluation."""
-    parser = argparse.ArgumentParser(description="Evaluate world-model dynamics on val split.")
-    parser.add_argument("--model-type", type=str, default="lstm_mdn", help="Model registry key.")
+    """Parse CLI arguments for per-seed and aggregated dynamics evaluation."""
+    parser = argparse.ArgumentParser(description="Evaluate dynamics models across seeds.")
+    parser.add_argument("--model-type", type=str, default="lstm_mdn")
     parser.add_argument(
-        "--checkpoint",
-        type=str,
-        default="checkpoints/mdn_rnn/mdn_rnn_best.pt",
-        help="Path to dynamics checkpoint.",
+        "--checkpoints",
+        nargs="+",
+        default=[
+            "checkpoints/mdn_rnn/seed42/mdn_rnn_best.pt",
+            "checkpoints/mdn_rnn/seed43/mdn_rnn_best.pt",
+            "checkpoints/mdn_rnn/seed44/mdn_rnn_best.pt",
+        ],
+        help="One or more checkpoint paths to evaluate and aggregate.",
     )
     parser.add_argument("--latents-dir", type=str, default="data/latents")
     parser.add_argument("--splits-file", type=str, default="data/splits.json")
@@ -295,113 +393,96 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--context-len", type=int, default=10)
-    parser.add_argument("--horizon", type=int, default=50)
     parser.add_argument("--num-rollouts", type=int, default=100)
-    parser.add_argument("--out-json", type=str, default="results/baseline_lstm.json")
-    parser.add_argument("--out-plot", type=str, default="results/open_loop_drift.png")
+    parser.add_argument("--out-dir", type=str, default="results")
+    parser.add_argument("--prefix", type=str, default="baseline_lstm")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--eval-seed", type=int, default=42)
     return parser.parse_args()
 
 
 def main() -> None:
-    """Run one-step, event, and open-loop drift evaluation and save JSON + plot."""
+    """Evaluate all checkpoints, write per-seed JSONs, summary JSON, and drift plot."""
     args = parse_args()
     logger = setup_logger("eval_dynamics")
-    set_seed(args.seed)
+    set_seed(args.eval_seed)
 
     device = resolve_device(args.device)
-    ckpt_path = resolve_path(args.checkpoint)
-    model, ckpt = load_dynamics_model(args.model_type, ckpt_path, device)
+    out_dir = ensure_dir(resolve_path(args.out_dir))
+    active_dims = load_active_dims(resolve_path(args.active_dims_file))
 
-    active_dims = ckpt.get("active_dims") or load_active_dims(resolve_path(args.active_dims_file))
     with open(resolve_path(args.splits_file), "r", encoding="utf-8") as f:
-        val_ids = [int(x) for x in json.load(f)["val"]]
+        splits = json.load(f)
+    train_ids = [int(x) for x in splits["train"]]
+    val_ids = [int(x) for x in splits["val"]]
 
+    train_episodes = load_split_episodes(resolve_path(args.latents_dir), train_ids, active_dims)
     val_episodes = load_split_episodes(resolve_path(args.latents_dir), val_ids, active_dims)
-    done_pos_weight = float(ckpt.get("done_pos_weight", 1.0))
+    train_mean_mu, train_mean_reward = compute_train_baselines(train_episodes)
 
-    one_step = evaluate_one_step_and_events(
-        model=model,
-        val_episodes=val_episodes,
-        seq_len=args.seq_len,
-        batch_size=args.batch_size,
-        done_pos_weight=done_pos_weight,
-        device=device,
-    )
+    reports: list[dict[str, Any]] = []
+    for ckpt_str in args.checkpoints:
+        ckpt_path = resolve_path(ckpt_str)
+        report = evaluate_single_checkpoint(
+            model_type=args.model_type,
+            ckpt_path=ckpt_path,
+            train_episodes=train_episodes,
+            val_episodes=val_episodes,
+            train_mean_mu=train_mean_mu,
+            train_mean_reward=train_mean_reward,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            context_len=args.context_len,
+            num_rollouts=args.num_rollouts,
+            device=device,
+            eval_seed=args.eval_seed,
+        )
+        reports.append(report)
 
-    windows = sample_rollout_windows(
-        val_episodes=val_episodes,
-        total_len=args.context_len + args.horizon,
-        num_windows=args.num_rollouts,
-        seed=args.seed,
-    )
+        seed_id = report["seed"]
+        seed_json = out_dir / f"{args.prefix}_seed{seed_id}.json"
+        with open(seed_json, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
 
-    drift_tau1 = evaluate_open_loop_drift(
-        model=model,
-        windows=windows,
-        context_len=args.context_len,
-        horizon=args.horizon,
-        tau=1.0,
-        device=device,
-        seed=args.seed,
-    )
-    drift_tau05 = evaluate_open_loop_drift(
-        model=model,
-        windows=windows,
-        context_len=args.context_len,
-        horizon=args.horizon,
-        tau=0.5,
-        device=device,
-        seed=args.seed,
-    )
+        os_m = report["one_step_and_events"]
+        logger.info(
+            "Seed %d (ep %d): val_NLL=%.4f | rew_MSE=%.4f (const=%.4f, ratio=%.3f) | "
+            "tile PR-AUC=%.4f ROC-AUC=%.4f F1=%.4f@%.3f",
+            seed_id,
+            report["best_epoch"],
+            os_m["mdn_nll"],
+            os_m["reward_mse"],
+            os_m["constant_reward_mse"],
+            os_m["reward_mse_ratio"],
+            os_m["tile_pr_auc"],
+            os_m["tile_roc_auc"],
+            os_m["tile_best_f1"],
+            os_m["tile_best_threshold"],
+        )
 
-    out_plot = resolve_path(args.out_plot)
-    plot_open_loop_drift([drift_tau1, drift_tau05], out_plot)
+    summary = aggregate_seed_reports(reports)
+    summary_path = out_dir / f"{args.prefix}_summary.json"
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
 
-    report = {
-        "model_type": ckpt.get("model_type", args.model_type),
-        "checkpoint": str(ckpt_path),
-        "epoch": int(ckpt.get("epoch", -1)),
-        "z_dim": len(active_dims),
-        "one_step_and_events": one_step,
-        "open_loop_drift": {
-            "tau_1.0": drift_tau1,
-            "tau_0.5": drift_tau05,
-        },
-    }
+    plot_path = out_dir / f"{args.prefix}_drift.png"
+    plot_drift_summary(summary, plot_path)
 
-    out_json = resolve_path(args.out_json)
-    ensure_dir(out_json.parent)
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
-
+    os_agg = summary["one_step_and_events"]
     logger.info(
-        "One-step val_mdn_nll=%.4f | reward_mse=%.4f | tile P=%.3f R=%.3f F1=%.3f AUC=%.4f",
-        one_step["val_mdn_nll"],
-        one_step["val_reward_mse"],
-        one_step["tile_precision"],
-        one_step["tile_recall"],
-        one_step["tile_f1"],
-        one_step["tile_roc_auc"],
+        "=== Summary (%d seeds) === val_NLL=%.4f±%.4f | rew_MSE=%.4f±%.4f (ratio=%.3f±%.3f) | "
+        "tile PR-AUC=%.4f±%.4f",
+        len(reports),
+        os_agg["mdn_nll"]["mean"],
+        os_agg["mdn_nll"]["std"],
+        os_agg["reward_mse"]["mean"],
+        os_agg["reward_mse"]["std"],
+        os_agg["reward_mse_ratio"]["mean"],
+        os_agg["reward_mse_ratio"]["std"],
+        os_agg["tile_pr_auc"]["mean"],
+        os_agg["tile_pr_auc"]["std"],
     )
-    logger.info(
-        "Open-loop drift (tau=1.0): h1=%.4f h10=%.4f h25=%.4f h50=%.4f (mean=%.4f)",
-        drift_tau1["mse_h1"],
-        drift_tau1["mse_h10"],
-        drift_tau1["mse_h25"],
-        drift_tau1["mse_h50"],
-        drift_tau1["mse_overall_mean"],
-    )
-    logger.info(
-        "Open-loop drift (tau=0.5): h1=%.4f h10=%.4f h25=%.4f h50=%.4f (mean=%.4f)",
-        drift_tau05["mse_h1"],
-        drift_tau05["mse_h10"],
-        drift_tau05["mse_h25"],
-        drift_tau05["mse_h50"],
-        drift_tau05["mse_overall_mean"],
-    )
-    logger.info("Saved metrics -> %s and drift plot -> %s", out_json, out_plot)
+    logger.info("Saved summary -> %s and plot -> %s", summary_path, plot_path)
 
 
 if __name__ == "__main__":

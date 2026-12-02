@@ -65,7 +65,6 @@ class DreamEnv:
         if self._state is None:
             raise RuntimeError("DreamEnv must be reset() before accessing hidden_state.")
         if isinstance(self._state, tuple):
-            # LSTM (h, c) where h has shape (1, 1, H)
             return self._state[0].squeeze(0).squeeze(0)
         return self._state.squeeze(0)
 
@@ -92,7 +91,6 @@ class DreamEnv:
                 out = self.model.step(z_ctx, a_ctx, self._state, tau=self.tau)
                 self._state = out.state_next
 
-            # Start dream at the real latent immediately following the context window
             t0 = start + self.context_steps
             eps0 = self.rng.standard_normal(size=ep.mu[t0].shape).astype(np.float32)
             self._z = torch.from_numpy(ep.mu[t0] + ep.std[t0] * eps0).unsqueeze(0).to(
@@ -161,17 +159,43 @@ def decode_active_latents(
     return np.clip(imgs, 0.0, 1.0)
 
 
+def save_filmstrip(
+    vae: ConvVAE,
+    trajectories: list[np.ndarray],
+    active_dims: list[int],
+    device: torch.device,
+    out_path: Path,
+    tau: float,
+) -> None:
+    """Save a 3-dream x 8-frame decoded filmstrip PNG."""
+    fig, axes = plt.subplots(len(trajectories), 8, figsize=(16.0, 6.2))
+    for row_idx, traj in enumerate(trajectories):
+        frame_indices = np.linspace(0, len(traj) - 1, num=8, dtype=int)
+        decoded = decode_active_latents(vae, traj[frame_indices], active_dims, device)
+        for col_idx, t_step in enumerate(frame_indices):
+            ax = axes[row_idx, col_idx]
+            ax.imshow(decoded[col_idx])
+            ax.set_title(f"Dream {row_idx + 1} t={t_step}", fontsize=8)
+            ax.axis("off")
+
+    fig.suptitle(f"DreamEnv Rollout Filmstrip (tau={tau:.1f}, up to 200 steps)", fontsize=12)
+    fig.tight_layout()
+    ensure_dir(out_path.parent)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
 def run_sanity_check(
     dynamics_ckpt: Path,
     vae_ckpt: Path,
     latents_dir: Path,
     splits_path: Path,
     active_dims_path: Path,
-    out_filmstrip: Path,
+    out_dir: Path,
     device: torch.device,
     seed: int = 42,
 ) -> None:
-    """Roll out 20x200 dreams at tau=0.5/1.0/1.2 and save 3x8 decoded filmstrip."""
+    """Roll out 20x200 dreams at tau=0.5/1.0/1.2 and save filmstrips for tau=0.5 and 1.0."""
     logger = setup_logger("dream_env")
     set_seed(seed)
 
@@ -198,7 +222,6 @@ def run_sanity_check(
     taus = (0.5, 1.0, 1.2)
     num_dreams = 20
     dream_steps = 200
-    saved_trajs_tau1: list[np.ndarray] = []
 
     for tau in taus:
         env = DreamEnv(
@@ -210,31 +233,41 @@ def run_sanity_check(
             device=device,
         )
         abs_z_curves = np.zeros((num_dreams, dream_steps + 1), dtype=np.float64)
+        cum_rewards: list[float] = []
+        done_fired_count = 0
+        saved_trajs: list[np.ndarray] = []
 
         for d_idx in range(num_dreams):
             z, _ = env.reset(seed=seed + d_idx)
             policy = SmoothedRandomPolicy(np.random.default_rng(seed + 1000 + d_idx))
             traj = [z]
             abs_z_curves[d_idx, 0] = float(np.mean(np.abs(z)))
+            ep_reward = 0.0
+            done_fired = False
 
             for t in range(1, dream_steps + 1):
                 action = policy.sample_action()
-                z, _, terminated, truncated, _ = env.step(action)
+                z, rew, terminated, truncated, _ = env.step(action)
                 traj.append(z)
+                ep_reward += rew
                 abs_z_curves[d_idx, t] = float(np.mean(np.abs(z)))
+                if terminated:
+                    done_fired = True
                 if terminated or truncated:
-                    # Pad remaining entries for clean mean-|z| logging if terminated early
                     if t < dream_steps:
                         abs_z_curves[d_idx, t + 1 :] = abs_z_curves[d_idx, t]
                     break
 
-            if abs(tau - 1.0) < 1e-6 and len(saved_trajs_tau1) < 3:
-                saved_trajs_tau1.append(np.stack(traj, axis=0))
+            cum_rewards.append(ep_reward)
+            if done_fired:
+                done_fired_count += 1
+            if len(saved_trajs) < 3:
+                saved_trajs.append(np.stack(traj, axis=0))
 
         mean_curve = abs_z_curves.mean(axis=0)
         logger.info(
             "Dream sanity tau=%.1f (20x%d steps) | mean |z| at t=[0,50,100,150,200]: "
-            "[%.3f, %.3f, %.3f, %.3f, %.3f] | max=%.3f",
+            "[%.3f, %.3f, %.3f, %.3f, %.3f] | max=%.3f | mean_cum_rew=%.2f±%.2f | done_fired=%.2f",
             tau,
             dream_steps,
             mean_curve[0],
@@ -243,36 +276,26 @@ def run_sanity_check(
             mean_curve[150],
             mean_curve[200],
             float(abs_z_curves.max()),
+            float(np.mean(cum_rewards)),
+            float(np.std(cum_rewards)),
+            done_fired_count / num_dreams,
         )
 
-    # Render 3 dreams x 8 evenly spaced frames at tau=1.0
-    fig, axes = plt.subplots(3, 8, figsize=(16.0, 6.2))
-    for row_idx, traj in enumerate(saved_trajs_tau1):
-        frame_indices = np.linspace(0, len(traj) - 1, num=8, dtype=int)
-        decoded = decode_active_latents(vae, traj[frame_indices], active_dims, device)
-        for col_idx, t_step in enumerate(frame_indices):
-            ax = axes[row_idx, col_idx]
-            ax.imshow(decoded[col_idx])
-            ax.set_title(f"Dream {row_idx + 1} t={t_step}", fontsize=8)
-            ax.axis("off")
-
-    fig.suptitle("DreamEnv Rollout Filmstrip (tau=1.0, 200 steps, VAE decoded)", fontsize=12)
-    fig.tight_layout()
-    ensure_dir(out_filmstrip.parent)
-    fig.savefig(out_filmstrip, dpi=150)
-    plt.close(fig)
-    logger.info("Saved dream filmstrip -> %s", out_filmstrip)
+        if abs(tau - 0.5) < 1e-6 or abs(tau - 1.0) < 1e-6:
+            filmstrip_path = out_dir / f"dream_filmstrip_tau{tau:.1f}.png"
+            save_filmstrip(vae, saved_trajs, active_dims, device, filmstrip_path, tau=tau)
+            logger.info("Saved dream filmstrip -> %s", filmstrip_path)
 
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for DreamEnv sanity checks."""
     parser = argparse.ArgumentParser(description="Run DreamEnv stability and filmstrip checks.")
-    parser.add_argument("--dynamics-ckpt", type=str, default="checkpoints/mdn_rnn/mdn_rnn_best.pt")
+    parser.add_argument("--dynamics-ckpt", type=str, default="checkpoints/mdn_rnn/seed42/mdn_rnn_best.pt")
     parser.add_argument("--vae-ckpt", type=str, default="checkpoints/vae/vae_best.pt")
     parser.add_argument("--latents-dir", type=str, default="data/latents")
     parser.add_argument("--splits-file", type=str, default="data/splits.json")
     parser.add_argument("--active-dims-file", type=str, default="data/active_dims.json")
-    parser.add_argument("--out-filmstrip", type=str, default="results/dream_filmstrip.png")
+    parser.add_argument("--out-dir", type=str, default="results")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -286,7 +309,7 @@ if __name__ == "__main__":
         latents_dir=resolve_path(args.latents_dir),
         splits_path=resolve_path(args.splits_file),
         active_dims_path=resolve_path(args.active_dims_file),
-        out_filmstrip=resolve_path(args.out_filmstrip),
+        out_dir=resolve_path(args.out_dir),
         device=resolve_device(args.device),
         seed=args.seed,
     )

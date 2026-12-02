@@ -1,4 +1,4 @@
-"""Train the baseline LSTM-MDN (MDN-RNN) world model on active latent sequences."""
+"""Train the baseline LSTM-MDN (MDN-RNN) world model with early stopping."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Optional
 
 import torch
 from torch.utils.data import DataLoader
@@ -19,82 +18,24 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.data.latent_seq import (
     LatentSequenceDataset,
+    compute_train_baselines,
     load_active_dims,
     load_split_episodes,
 )
+from src.eval_utils import evaluate_teacher_forced
 from src.models.mdn_rnn import MDNRNN, MDNRNNLossWeights
 from src.models.vae import resolve_device
 from src.utils import ensure_dir, resolve_path, set_seed, setup_logger
 
 
-def evaluate_epoch(
-    model: MDNRNN,
-    val_loader: DataLoader,
-    done_pos_weight: float,
-    weights: MDNRNNLossWeights,
-    device: torch.device,
-) -> dict[str, float]:
-    """Evaluate validation losses and tile-event precision/recall."""
-    model.eval()
-    total_steps = 0
-    mdn_sum = 0.0
-    rew_sum = 0.0
-    tile_bce_sum = 0.0
-    done_bce_sum = 0.0
-    tp = fp = fn = 0
-
-    with torch.no_grad():
-        for batch in val_loader:
-            z_in = batch["z_in"].to(device)
-            a_in = batch["a_in"].to(device)
-            z_target = batch["z_target"].to(device)
-            tile_target = batch["tile_target"].to(device)
-            reward_target = batch["reward_target"].to(device)
-            done_target = batch["done_target"].to(device)
-
-            out = model.evaluate_sequence(
-                z_seq=z_in,
-                action_seq=a_in,
-                z_target=z_target,
-                tile_target=tile_target,
-                reward_target=reward_target,
-                done_target=done_target,
-                done_pos_weight=done_pos_weight,
-                weights=weights,
-            )
-
-            n = z_in.shape[0] * z_in.shape[1]
-            total_steps += n
-            mdn_sum += float(out["mdn_nll"].item()) * n
-            rew_sum += float(out["reward_mse"].item()) * n
-            tile_bce_sum += float(out["tile_bce"].item()) * n
-            done_bce_sum += float(out["done_bce"].item()) * n
-
-            preds = out["tile_prob"] >= 0.5
-            trues = tile_target >= 0.5
-            tp += int((preds & trues).sum().item())
-            fp += int((preds & ~trues).sum().item())
-            fn += int((~preds & trues).sum().item())
-
-    precision = tp / max(tp + fp, 1)
-    recall = tp / max(tp + fn, 1)
-    return {
-        "mdn_nll": mdn_sum / total_steps,
-        "reward_mse": rew_sum / total_steps,
-        "tile_bce": tile_bce_sum / total_steps,
-        "done_bce": done_bce_sum / total_steps,
-        "tile_precision": precision,
-        "tile_recall": recall,
-    }
-
-
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for MDN-RNN training."""
     parser = argparse.ArgumentParser(description="Train baseline LSTM-MDN world model.")
-    parser.add_argument("--epochs", type=int, default=20, help="Number of training epochs.")
-    parser.add_argument("--batch-size", type=int, default=64, help="Batch size.")
-    parser.add_argument("--lr", type=float, default=1e-3, help="Adam learning rate.")
-    parser.add_argument("--seq-len", type=int, default=64, help="Training window length.")
+    parser.add_argument("--epochs", type=int, default=60, help="Max training epochs (default: 60).")
+    parser.add_argument("--patience", type=int, default=8, help="Early stopping patience on val NLL (0 disables).")
+    parser.add_argument("--batch-size", type=int, default=64, help="Batch size (default: 64).")
+    parser.add_argument("--lr", type=float, default=1e-3, help="Adam learning rate (default: 1e-3).")
+    parser.add_argument("--seq-len", type=int, default=64, help="Training window length (default: 64).")
     parser.add_argument(
         "--device",
         type=str,
@@ -120,6 +61,12 @@ def parse_args() -> argparse.Namespace:
         default=16,
         help="Random windows sampled per train episode per epoch (default: 16).",
     )
+    parser.add_argument(
+        "--max-done-pos-weight",
+        type=float,
+        default=100.0,
+        help="Upper cap on pos_weight for done_terminated BCE (default: 100.0).",
+    )
     parser.add_argument("--w-tile", type=float, default=1.0, help="Weight for tile BCE loss.")
     parser.add_argument("--w-reward", type=float, default=1.0, help="Weight for reward MSE loss.")
     parser.add_argument("--w-done", type=float, default=0.5, help="Weight for done BCE loss.")
@@ -141,6 +88,11 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="data/active_dims.json",
         help="Path to data/active_dims.json.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume training from <out>/mdn_rnn_best.pt (or mdn_rnn_last.pt) up to --epochs.",
     )
     return parser.parse_args()
 
@@ -178,13 +130,61 @@ def main() -> None:
 
     train_episodes = load_split_episodes(latents_dir, train_ids, active_dims)
     val_episodes = load_split_episodes(latents_dir, val_ids, active_dims)
+    _, train_mean_reward = compute_train_baselines(train_episodes)
+
+    model = MDNRNN(z_dim=z_dim, action_dim=3, hidden_size=256, num_gaussians=5).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+
+    start_epoch = 1
+    best_val_nll = float("inf")
+    best_epoch = 0
+    epochs_without_improve = 0
+    history: list[dict[str, float]] = []
+
+    if args.resume:
+        last_ckpt_path = out_dir / "mdn_rnn_last.pt"
+        best_ckpt_path = out_dir / "mdn_rnn_best.pt"
+        resume_path = last_ckpt_path if last_ckpt_path.exists() else best_ckpt_path
+        if not resume_path.exists():
+            raise FileNotFoundError(f"Cannot --resume: no checkpoint found in {out_dir}")
+        ckpt = torch.load(resume_path, map_location=device)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        resumed_epoch = int(ckpt["epoch"])
+        start_epoch = resumed_epoch + 1
+        best_val_nll = float(ckpt.get("best_val_mdn_nll", ckpt["val_mdn_nll"]))
+        best_epoch = int(ckpt.get("best_epoch", resumed_epoch))
+
+        hist_path = out_dir / "history.json"
+        if hist_path.exists():
+            with open(hist_path, "r", encoding="utf-8") as f:
+                prev_summary = json.load(f)
+            history = [
+                h for h in prev_summary.get("history", []) if int(h["epoch"]) <= resumed_epoch
+            ]
+            if history:
+                best_val_nll = min(float(h["val_mdn_nll"]) for h in history)
+                best_rec = min(history, key=lambda h: float(h["val_mdn_nll"]))
+                best_epoch = int(best_rec["epoch"])
+                epochs_without_improve = resumed_epoch - best_epoch
+        logger.info(
+            "Resuming from %s (epoch %d -> %d, best_epoch=%d, best_val_nll=%.4f, patience_used=%d/%d)",
+            resume_path,
+            resumed_epoch,
+            args.epochs,
+            best_epoch,
+            best_val_nll,
+            epochs_without_improve,
+            args.patience,
+        )
 
     train_ds = LatentSequenceDataset(
         train_episodes,
         seq_len=args.seq_len,
-        seed=args.seed,
+        seed=args.seed + (start_epoch - 1) * 1000,
         deterministic=False,
         samples_per_epoch=len(train_episodes) * args.windows_per_episode,
+        max_done_pos_weight=args.max_done_pos_weight,
     )
     val_ds = LatentSequenceDataset(
         val_episodes,
@@ -192,6 +192,7 @@ def main() -> None:
         seed=args.seed,
         deterministic=True,
         val_stride=args.seq_len,
+        max_done_pos_weight=args.max_done_pos_weight,
     )
 
     train_loader = DataLoader(
@@ -206,23 +207,21 @@ def main() -> None:
     )
     done_pos_weight = train_ds.done_pos_weight
 
-    model = MDNRNN(z_dim=z_dim, action_dim=3, hidden_size=256, num_gaussians=5).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-
     logger.info(
-        "Initialized MDNRNN on %s | params=%s | D=%d | train_windows=%d | val_windows=%d | done_pos_weight=%.1f",
+        "Initialized MDNRNN on %s | seed=%d | params=%s | D=%d | train_windows=%d | "
+        "val_windows=%d (%d val eps) | done_pos_weight=%.1f (raw=%.1f)",
         device,
+        args.seed,
         f"{model.count_parameters():,}",
         z_dim,
         len(train_ds),
         len(val_ds),
+        len(val_episodes),
         done_pos_weight,
+        train_ds.raw_done_pos_weight,
     )
 
-    best_val_nll = float("inf")
-    history: list[dict[str, float]] = []
-
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         model.train()
         tr_steps = 0
@@ -233,9 +232,9 @@ def main() -> None:
 
         for batch in tqdm(
             train_loader,
-            desc=f"Epoch {epoch}/{args.epochs}",
+            desc=f"Seed {args.seed} | Ep {epoch}/{args.epochs}",
             unit="batch",
-            mininterval=2.0,
+            mininterval=3.0,
         ):
             z_in = batch["z_in"].to(device)
             a_in = batch["a_in"].to(device)
@@ -266,12 +265,13 @@ def main() -> None:
             tr_tile_sum += float(out["tile_bce"].item()) * n
             tr_done_sum += float(out["done_bce"].item()) * n
 
-        val_metrics = evaluate_epoch(
+        val_metrics = evaluate_teacher_forced(
             model=model,
             val_loader=val_loader,
             done_pos_weight=done_pos_weight,
-            weights=weights,
             device=device,
+            constant_reward_pred=train_mean_reward,
+            compute_full_event_metrics=False,
         )
         elapsed = time.perf_counter() - t0
 
@@ -293,29 +293,40 @@ def main() -> None:
             val_metrics["mdn_nll"],
             val_metrics["reward_mse"],
             val_metrics["tile_bce"],
-            val_metrics["tile_precision"],
-            val_metrics["tile_recall"],
+            val_metrics["tile_precision_05"],
+            val_metrics["tile_recall_05"],
             val_metrics["done_bce"],
         )
 
-        record = {
-            "epoch": float(epoch),
-            "elapsed_s": elapsed,
-            "train_mdn_nll": tr_mdn,
-            "train_reward_mse": tr_rew,
-            "train_tile_bce": tr_tile,
-            "train_done_bce": tr_done,
-            **{f"val_{k}": v for k, v in val_metrics.items()},
-        }
-        history.append(record)
+        history.append(
+            {
+                "epoch": float(epoch),
+                "elapsed_s": elapsed,
+                "train_mdn_nll": tr_mdn,
+                "train_reward_mse": tr_rew,
+                "train_tile_bce": tr_tile,
+                "train_done_bce": tr_done,
+                "val_mdn_nll": float(val_metrics["mdn_nll"]),
+                "val_reward_mse": float(val_metrics["reward_mse"]),
+                "val_tile_bce": float(val_metrics["tile_bce"]),
+                "val_done_bce": float(val_metrics["done_bce"]),
+                "val_tile_precision_05": float(val_metrics["tile_precision_05"]),
+                "val_tile_recall_05": float(val_metrics["tile_recall_05"]),
+            }
+        )
 
         if val_metrics["mdn_nll"] < best_val_nll:
-            best_val_nll = val_metrics["mdn_nll"]
+            best_val_nll = float(val_metrics["mdn_nll"])
+            best_epoch = epoch
+            epochs_without_improve = 0
             ckpt_path = out_dir / "mdn_rnn_best.pt"
             torch.save(
                 {
                     "model_type": "lstm_mdn",
+                    "seed": args.seed,
                     "epoch": epoch,
+                    "best_epoch": best_epoch,
+                    "best_val_mdn_nll": best_val_nll,
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "val_mdn_nll": best_val_nll,
@@ -325,6 +336,7 @@ def main() -> None:
                     "num_gaussians": 5,
                     "active_dims": active_dims,
                     "done_pos_weight": done_pos_weight,
+                    "raw_done_pos_weight": train_ds.raw_done_pos_weight,
                     "loss_weights": {
                         "tile_bce": weights.tile_bce,
                         "reward_mse": weights.reward_mse,
@@ -334,9 +346,48 @@ def main() -> None:
                 ckpt_path,
             )
             logger.info("Saved new best checkpoint -> %s (val_mdn_nll=%.4f)", ckpt_path, best_val_nll)
+        else:
+            epochs_without_improve += 1
 
+        torch.save(
+            {
+                "model_type": "lstm_mdn",
+                "seed": args.seed,
+                "epoch": epoch,
+                "best_epoch": best_epoch,
+                "best_val_mdn_nll": best_val_nll,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "val_mdn_nll": float(val_metrics["mdn_nll"]),
+                "z_dim": z_dim,
+                "action_dim": 3,
+                "hidden_size": 256,
+                "num_gaussians": 5,
+                "active_dims": active_dims,
+                "done_pos_weight": done_pos_weight,
+                "raw_done_pos_weight": train_ds.raw_done_pos_weight,
+            },
+            out_dir / "mdn_rnn_last.pt",
+        )
+
+        if args.patience > 0 and epochs_without_improve >= args.patience:
+            logger.info(
+                "Early stopping triggered at epoch %d (best epoch=%d, val_mdn_nll=%.4f)",
+                epoch,
+                best_epoch,
+                best_val_nll,
+            )
+            break
+
+    summary = {
+        "seed": args.seed,
+        "best_epoch": best_epoch,
+        "epochs_run": len(history),
+        "best_val_mdn_nll": best_val_nll,
+        "history": history,
+    }
     with open(out_dir / "history.json", "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
+        json.dump(summary, f, indent=2)
 
 
 if __name__ == "__main__":

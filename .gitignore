@@ -15,6 +15,7 @@ logs/
 *.npz
 *.png
 !results/*.png
+!results/**/*.png
 *.pt
 *.pth
 *.dat

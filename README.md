@@ -89,27 +89,27 @@ pip install -r requirements.txt
    python src/models/mdn_rnn.py
    ```
 
-3. **Train the LSTM-MDN world model**:
+3. **Train the LSTM-MDN world model** *(note: only `30` train / `1` val real `done_terminated` steps exist in the dataset, so `done_pos_weight` is capped at `--max-done-pos-weight 100.0` by default and the `done` head is expected to be unreliable)*:
 
    - Smoke test (2 epochs on 100 episodes):
      ```bash
      python scripts/train_mdn_rnn.py --epochs 2 --max-episodes 100 --batch-size 64 --lr 1e-3 --seq-len 64 --device mps --seed 42 --out checkpoints/mdn_rnn
      ```
-   - Full training (e.g., 25 epochs on all 900 train / 100 val episodes):
+   - Full 3-seed training (up to 150 epochs with patience 8 on val MDN NLL):
      ```bash
      mkdir -p logs
-     nohup caffeinate -dims python -u scripts/train_mdn_rnn.py --epochs 25 --batch-size 64 --lr 1e-3 --seq-len 64 --device mps --seed 42 --out checkpoints/mdn_rnn > logs/mdn_rnn_train.log 2>&1 < /dev/null &
-     tail -f logs/mdn_rnn_train.log
+     nohup caffeinate -dims bash -c 'for SEED in 42 43 44; do python -u scripts/train_mdn_rnn.py --epochs 150 --patience 8 --batch-size 64 --lr 1e-3 --seq-len 64 --max-done-pos-weight 100.0 --device mps --seed $SEED --out checkpoints/mdn_rnn/seed$SEED > logs/mdn_rnn_seed${SEED}.log 2>&1; done' > logs/mdn_rnn_runner.log 2>&1 < /dev/null &
+     tail -f logs/mdn_rnn_seed42.log
      ```
 
-4. **Evaluate dynamics** (one-step val NLL, tile-event P/R/F1/AUC, and open-loop rollout drift for `tau=1.0` & `tau=0.5` -> `results/baseline_lstm.json` + `results/open_loop_drift.png`):
+4. **Evaluate dynamics across seeds** (teacher-forced one-step NLL, reward MSE vs constant predictor, tile-event PR-AUC / ROC-AUC / best-F1, and open-loop drift at `H=50` & `H=200` vs persistence and mean-latent baselines -> `results/baseline_lstm_seed{N}.json`, `results/baseline_lstm_summary.json`, `results/baseline_lstm_drift.png`):
 
    ```bash
    python scripts/eval_dynamics.py
    ```
 
-5. **Sanity-check `DreamEnv`** (20×200 random-action dreams at `tau=0.5/1.0/1.2` + decoded 3×8 filmstrip -> `results/dream_filmstrip.png`):
+5. **Sanity-check `DreamEnv`** (20×200 random-action dreams at `tau=0.5/1.0/1.2` + decoded 3×8 filmstrips -> `results/dream_filmstrip_tau0.5.png`, `results/dream_filmstrip_tau1.0.png`):
 
    ```bash
-   python src/dream_env.py
+   python src/dream_env.py --dynamics-ckpt checkpoints/mdn_rnn/seed42/mdn_rnn_best.pt
    ```

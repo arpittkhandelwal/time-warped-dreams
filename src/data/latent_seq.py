@@ -98,6 +98,7 @@ class LatentSequenceDataset(Dataset):
         deterministic: bool = False,
         samples_per_epoch: Optional[int] = None,
         val_stride: Optional[int] = None,
+        max_done_pos_weight: float = 100.0,
     ) -> None:
         super().__init__()
         self.seq_len = seq_len
@@ -119,7 +120,8 @@ class LatentSequenceDataset(Dataset):
         total_steps = sum(len(ep.done_terminated) - 1 for ep in self.episodes)
         pos_done = sum(float(ep.done_terminated[1:].sum()) for ep in self.episodes)
         neg_done = max(total_steps - pos_done, 0.0)
-        self.done_pos_weight = float(neg_done / max(pos_done, 1.0))
+        self.raw_done_pos_weight = float(neg_done / max(pos_done, 1.0))
+        self.done_pos_weight = float(min(self.raw_done_pos_weight, max_done_pos_weight))
 
         pos_tile = sum(float(ep.tile_event[1:].sum()) for ep in self.episodes)
         self.tile_pos_rate = float(pos_tile / max(total_steps, 1))
@@ -185,3 +187,16 @@ class LatentSequenceDataset(Dataset):
         prev_cum = int(self.cum_starts[ep_idx - 1]) if ep_idx > 0 else 0
         start = global_pos - prev_cum
         return self._slice_window(self.episodes[ep_idx], start, self.rng)
+
+
+def compute_train_baselines(episodes: list[EpisodeLatents]) -> tuple[np.ndarray, float]:
+    """Compute per-dim mean latent (D,) and scalar mean step reward from train split."""
+    total_frames = sum(len(ep.mu) for ep in episodes)
+    mu_sum = np.zeros(episodes[0].mu.shape[1], dtype=np.float64)
+    reward_sum = 0.0
+    for ep in episodes:
+        mu_sum += ep.mu.sum(axis=0, dtype=np.float64)
+        reward_sum += float(ep.rewards.sum(dtype=np.float64))
+    mean_mu = (mu_sum / total_frames).astype(np.float32)
+    mean_reward = float(reward_sum / total_frames)
+    return mean_mu, mean_reward
