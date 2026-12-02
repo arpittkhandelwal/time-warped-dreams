@@ -102,7 +102,7 @@ pip install -r requirements.txt
      tail -f logs/mdn_rnn_seed42.log
      ```
 
-4. **Evaluate dynamics across seeds** (teacher-forced one-step NLL, reward MSE vs constant predictor, tile-event PR-AUC / ROC-AUC / best-F1, and open-loop drift at `H=50` & `H=200` vs persistence and mean-latent baselines -> `results/baseline_lstm_seed{N}.json`, `results/baseline_lstm_summary.json`, `results/baseline_lstm_drift.png`):
+4. **Evaluate dynamics across seeds** (teacher-forced one-step NLL vs marginal/persistence Gaussian references, reward MSE vs constant predictor, tile-event PR-AUC / ROC-AUC / best-F1 / 10-bin calibration, 16-sample fair drift over 200 unified `H=200` val windows, and real-action dream reward calibration -> `results/baseline_lstm_seed{N}.json`, `results/baseline_lstm_summary.json`, `results/baseline_lstm_drift.png`):
 
    ```bash
    python scripts/eval_dynamics.py

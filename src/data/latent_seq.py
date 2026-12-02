@@ -200,3 +200,52 @@ def compute_train_baselines(episodes: list[EpisodeLatents]) -> tuple[np.ndarray,
     mean_mu = (mu_sum / total_frames).astype(np.float32)
     mean_reward = float(reward_sum / total_frames)
     return mean_mu, mean_reward
+
+
+def compute_train_gaussian_stats(episodes: list[EpisodeLatents]) -> dict[str, np.ndarray]:
+    """Compute train-split marginal and one-step residual Gaussian stats on active dims."""
+    d_dim = episodes[0].mu.shape[1]
+    total_frames = 0
+    total_trans = 0
+
+    mu_sum = np.zeros(d_dim, dtype=np.float64)
+    mu_sq_sum = np.zeros(d_dim, dtype=np.float64)
+    var_post_sum = np.zeros(d_dim, dtype=np.float64)
+
+    mu_diff_sq_sum = np.zeros(d_dim, dtype=np.float64)
+    z_diff_var_sum = np.zeros(d_dim, dtype=np.float64)
+
+    for ep in episodes:
+        total_frames += len(ep.mu)
+        mu64 = ep.mu.astype(np.float64)
+        var64 = np.square(ep.std.astype(np.float64))
+        mu_sum += mu64.sum(axis=0)
+        mu_sq_sum += np.square(mu64).sum(axis=0)
+        var_post_sum += var64.sum(axis=0)
+
+        if len(ep.mu) > 1:
+            total_trans += len(ep.mu) - 1
+            diff_mu = mu64[1:] - mu64[:-1]
+            diff_sq = np.square(diff_mu)
+            mu_diff_sq_sum += diff_sq.sum(axis=0)
+            # Var(z_{t+1} - z_t) = E[(mu_{t+1}-mu_t)^2] + E[var_{t+1}] + E[var_t]
+            z_diff_var_sum += (diff_sq + var64[1:] + var64[:-1]).sum(axis=0)
+
+    mean_mu = mu_sum / total_frames
+    std_mu = np.sqrt(np.maximum(mu_sq_sum / total_frames - np.square(mean_mu), 1e-8))
+    std_z = np.sqrt(
+        np.maximum(
+            (mu_sq_sum + var_post_sum) / total_frames - np.square(mean_mu),
+            1e-8,
+        )
+    )
+    std_mu_res = np.sqrt(np.maximum(mu_diff_sq_sum / total_trans, 1e-8))
+    std_z_res = np.sqrt(np.maximum(z_diff_var_sum / total_trans, 1e-8))
+
+    return {
+        "mean_mu": mean_mu.astype(np.float32),
+        "std_mu": std_mu.astype(np.float32),
+        "std_z": std_z.astype(np.float32),
+        "std_mu_res": std_mu_res.astype(np.float32),
+        "std_z_res": std_z_res.astype(np.float32),
+    }
