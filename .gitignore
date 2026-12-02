@@ -8,8 +8,12 @@ __pycache__/
 
 # Data & generated artifacts
 data/rollouts/
+data/latents/
+checkpoints/
 *.npz
 *.png
+*.pt
+*.pth
 
 # OS & editor files
 .DS_Store

@@ -2,7 +2,7 @@
 
 Research project investigating **Time-Warped Dreams**: replacing the LSTM in the original World Models architecture (Ha & Schmidhuber, 2018) with a **Neural CDE** (Controlled Differential Equation), combined with **ensemble-based uncertainty** to reduce exploitation of learned dream environments.
 
-This repository currently contains the baseline project setup and `CarRacing` rollout data collection pipeline.
+This repository contains the `CarRacing` baseline rollout collection and **Stage 1** (data sanity checks, Conv-VAE training, and latent trajectory encoding).
 
 ## Setup
 
@@ -34,4 +34,35 @@ pip install -r requirements.txt
 
    ```bash
    python scripts/inspect_rollouts.py data/rollouts/episode_00000.npz
+   ```
+
+## Stage 1: Data Sanity, Conv-VAE & Latent Encoding
+
+1. **Run dataset sanity checks** (lengths, NaN/Inf, rewards, early `dones`, HUD/zoom inspection):
+
+   ```bash
+   python scripts/dataset_stats.py
+   ```
+
+2. **Generate episode-level train/val splits** (`900` train / `100` val -> `data/splits.json`):
+
+   ```bash
+   python src/preprocess.py
+   ```
+
+3. **Train the Conv-VAE** (`64x64x3`, `z=32`, ~4.35M params; crops bottom 12 HUD rows & skips 50 zoom-in frames):
+
+   - Smoke test (1 epoch on 50 episodes):
+     ```bash
+     python scripts/train_vae.py --epochs 1 --max-episodes 50
+     ```
+   - Full training (e.g., 10 epochs):
+     ```bash
+     python scripts/train_vae.py --epochs 10 --batch-size 128 --lr 1e-4 --beta 1.0 --out checkpoints/vae
+     ```
+
+4. **Encode all 1,000 episodes to latent `(mu, logvar)` trajectories**:
+
+   ```bash
+   python scripts/encode_latents.py --checkpoint checkpoints/vae/vae_best.pt --out data/latents
    ```
