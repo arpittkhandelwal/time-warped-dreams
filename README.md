@@ -149,11 +149,11 @@ Trains an `807`-parameter linear controller `a = squash(W [z_t, h_t] + b)` (`ste
    python scripts/train_controller.py --tau 0.5 --generations 3 --popsize 8 --eval-every 1 --out checkpoints/ctrl_smoke --results-dir results/smoke_ctrl
    ```
 
-2. **Full runs** (`60` gens, `popsize=32`, `sigma0=0.5`, `R=4` shared starts, `tau in {0.5, 1.0, 1.2}` -> `results/ctrl_baseline_tau{T}.json`):
+2. **Full suite** (`200` gens, `popsize=64`, `sigma0=0.5`, `R=8` shared starts, `128×2` fixed virtual eval every 10 gens, `8`-ep real monitor every 20 gens, `tau in {0.1, 0.5, 1.0, 1.2}` × `3` CMA seeds `{0, 1, 2}` -> `results/ctrl_baseline_tau{T}_seed{S}.json` & `results/ctrl_baseline_summary.json`):
 
    ```bash
-   for TAU in 0.5 1.0 1.2; do
-     python -u scripts/train_controller.py --tau $TAU --generations 60 --popsize 32 --eval-every 5 --out checkpoints/ctrl_baseline --results-dir results
-   done
+   python -u scripts/run_ctrl_baseline_suite.py
    ```
+   Key result (`20` paired real seeds, `t=60..259`): `tau=1.2` reaches `150.16 ± 30.26` (`seed 1 = 190.73`), `tau=0.5` `135.88 ± 24.74`, `tau=0.1` `132.79 ± 23.42`, `tau=1.0` `87.15 ± 59.10`, significantly beating `constant` (`15.44`) and `smoothed_random` (`16.40`), behind privileged pixel `road_follower` (`232.28`).
+
 
